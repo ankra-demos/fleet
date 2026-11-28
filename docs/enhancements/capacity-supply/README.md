@@ -27,8 +27,8 @@ stage: alpha
 
 A provider operator needs to see, for each site and pool, how many machines can
 be allocated now, and why every other machine cannot. This enhancement adds
-that view, plus three actions on a machine: offer, withdraw, and quarantine.
-Quarantine is a supply-side block on the capacity record. It never holds the
+that view, plus three actions on a machine: offer, withdraw, and supply hold.
+A supply hold is a supply-side block on the capacity record. It never holds the
 server's custody.
 
 No action can make a machine allocatable. A machine is allocatable only when
@@ -58,7 +58,7 @@ that needs a person.
 - Show what check returns each unavailable machine to service.
 - Let an operator withdraw a machine from new allocations without touching its
   current customer.
-- Let an operator quarantine a machine that cannot be trusted, and return it
+- Let an operator hold a machine that cannot be trusted, and return it
   only after named checks pass.
 - Keep one writer for every field, and no new database.
 
@@ -74,7 +74,7 @@ Four parts, each using records Fleet already has or proposes:
    into exactly one state with a reason and the checks that remain. It already
    writes the capacity conditions from evidence.
 2. **Actions.** Offer and withdraw change the capacity's allocation policy.
-   Quarantine adds a block with required checks to the capacity.
+   A supply hold adds a block with required checks to the capacity.
 3. **Summary.** The projector also writes a small count per site and pool.
 4. **Provider view.** Staff read the summary and drill into machines.
 
@@ -83,13 +83,15 @@ that capacity publication already provides.
 
 ### User stories
 
-- An operator sees why a machine is quarantined and which checks return it to
+- An operator sees why a machine is held and which checks return it to
   service.
 - An operator withdraws a machine for planned work. Its customer keeps running.
 - A capacity planner reports available supply and separates it from machines
   that are being cleaned or commissioned.
-- An operator quarantines a machine after a failed wipe, and the machine stays
-  out of supply after the customer releases it.
+- An operator places a supply hold on a machine after a failed wipe, and the
+  machine stays out of supply after the customer releases it. A failed release
+  wipe does not close `WipeVerified`: the check stays open until a later wipe
+  that the contract admits succeeds with verified evidence.
 
 ## Design details
 
@@ -106,27 +108,29 @@ this order counts each machine once.
 | `Recovery` | An operation outcome is unknown, or custody is `Unverified`. | Recovery hold, custody state | A recovery decision settles the hold, or an operator resolves custody. |
 | `Allocated` | A customer Machine holds the server. | Custody holder `Allocation` | The customer releases it. |
 | `Cleaning` | The allocation ended and release gates are open. | Custody holder `Release`, open gates | Every gate has evidence, including a wipe that meets the pinned cleaning policy. |
-| `Quarantined` | Staff blocked the capacity from supply. | Quarantine block on the capacity | Every check on the block has evidence. |
+| `Held` | Staff blocked the capacity from supply. | Supply hold block on the capacity | Every check on the block has evidence. |
 | `Withdrawn` | Allocation policy is `Disabled`. | Capacity spec | An operator offers it again. |
 | `Commissioning` | The server is not `Prepared` or `Healthy`: never commissioned, commissioning running or failed, plan changed, or evidence expired. A withdrawn machine that was never commissioned shows `Withdrawn`, because that state is evaluated first. | Commissioning result, discovery | A commissioning under the current plan succeeds. |
 | `Unknown` | Evidence is missing, such as an unreachable cleaning policy owner. | The capacity's `Available` condition | The evidence returns. |
 | `Available` | The capacity's `Available` condition is true. | Capacity conditions | Not applicable. |
 
-An `Allocated` or `Cleaning` machine that an operator also withdrew or
-quarantined keeps its current state. The reason lists the pending block or
-withdrawal, so the operator sees that the machine will not return to supply on
-release.
+A machine in the automatic quarantine that [machine lifecycle][lifecycle]
+applies to an unknown outcome shows `Recovery` first, whether or not it also
+carries a supply hold. An `Allocated` or `Cleaning` machine that an operator
+also withdrew or held keeps its current state. The reason lists the pending
+block or withdrawal, so the operator sees that the machine will not return to
+supply on release.
 
 Every state has a reason code drawn from the existing capacity condition
 reasons (for example `NotCommissioned`, `PlanChanged`, `EvidenceExpired`,
-`DeviceReplaced`, `RecoveryHold`), plus the open release gates and quarantine
+`DeviceReplaced`, `RecoveryHold`), plus the open release gates and supply hold
 checks. The state never contains customer identity.
 
 ### Actions
 
 Offer and withdraw move a machine between `Withdrawn` and the evidence-derived
-states. Quarantine keeps a machine out of supply until named checks have
-evidence. Quarantine can be recorded at any time, and it never changes custody.
+states. A supply hold keeps a machine out of supply until named checks have
+evidence. It can be recorded at any time, and it never changes custody.
 
 #### Offer
 
@@ -136,7 +140,7 @@ an `Active` Device, a pool label, and a resolving cleaning policy before the
 update is admitted. Offering does not require commissioning.
 
 Offer changes intent only. The machine is `Available` only after the projector
-finds it `Prepared`, `Healthy`, held by nobody, and not quarantined. An offered
+finds it `Prepared`, `Healthy`, free, and not held. An offered
 machine that was never commissioned shows `Commissioning`.
 
 #### Withdraw
@@ -149,14 +153,20 @@ runs as usual and the machine then shows `Withdrawn`.
 An allocator that selected the capacity but has not yet claimed its server
 withdraws that selection, as it does today.
 
-#### Quarantine
+#### Supply hold
 
-Quarantine records that a machine must not be offered until named checks have
+A supply hold records that a machine must not be offered until named checks have
 evidence. It is proposed. It lives on the capacity record, which already decides
 whether a machine is offered, and it never holds custody. Custody keeps its
-current holder, its fence, and its admission rules, so quarantine adds no
+current holder, its fence, and its admission rules, so a supply hold adds no
 holder, no transition, and no change to the [device operations
 contract][device-ops].
+
+A supply hold is not the quarantine in [machine lifecycle][lifecycle]. That
+quarantine is automatic: Fleet applies it when an operation outcome is unknown,
+and recovery clears it. A supply hold is a staff decision about supply. The two
+do not depend on each other and can apply to one machine. Such a machine shows
+`Recovery` first, and it returns to supply only when neither applies.
 
 A staff recovery operator records the block on the capacity, with a reason code
 and a set of required checks. The capacity operator may not set it. There is no
@@ -165,7 +175,7 @@ has one writer.
 
 ```yaml
 # Capacity spec, written by a staff recovery operator (provisional)
-quarantine:
+supplyHold:
   reason: SuspectedHardwareFault     # provisional reason codes
   setBy: ops-example@provider.example
   setAt: "2026-11-27T10:00:00Z"
@@ -187,10 +197,10 @@ that sets that field. It refuses a value that differs from the caller, refuses
 block with no checks, an unknown check, or a check that cannot be satisfied for
 this machine is refused.
 
-Setting or editing a quarantine, like withdraw, does not require the
+Setting or editing a supply hold, like withdraw, does not require the
 registration checks that offering requires: an Active Device, a pool label, and
 a resolving cleaning policy. A machine that fails registration can still be
-quarantined.
+held.
 
 Each check is satisfied by an operation or observation that the device
 operations contract already admits. Evidence counts only if it is
@@ -200,20 +210,28 @@ after `setAt`.
 
 | Check | Satisfied by | Refused at admission when |
 | --- | --- | --- |
-| `WipeVerified` | The verified wipe of the release that ends the current allocation, including one already in progress, or a later wipe the contract admits, which is a settling wipe for a held operation. The wipe meets the cleaning policy pinned for the server and finishes after `setAt`. | The holder is `None` or `Service`, or the release wipe has already finished, because the contract admits no wipe from those holders and a finished wipe cannot count. A block set while the machine is allocated or being released is accepted. |
+| `WipeVerified` | The verified wipe of the release that ends the current allocation, including one already in progress, or a later wipe the contract admits, which is a settling wipe for a held operation. The wipe meets the cleaning policy pinned for the server and finishes after `setAt`. A failed release wipe, or one whose outcome is unknown, does not close the check and does not count as finished: the check stays open until a later wipe the contract admits succeeds with verified evidence. If the server is retired instead, the hold ends with the capacity record. | The holder is `None` or `Service`, or the release wipe has already finished with success, because the contract admits no wipe from those holders and a finished wipe cannot count. A block set while the machine is allocated or being released is accepted. |
 | `Recommissioned` | A `DeviceCommissioning` that succeeds under the current plan. It is admitted from holder `None`, after the release finishes. | The Device is Retired, because the contract admits no commissioning there. |
 | `IdentityReverified` | Discovery matches the Device's serial, system UUID, and BMC key. | Never. |
 | `PersonReview` | A staff recovery operator other than `setBy` records `reviewedBy`. | Never. |
 
+The allocator reads the block on the capacity itself and refuses any capacity
+that carries one. It stops refusing only when one of two things holds: it has
+re-evaluated the evidence for every required check and each is closed, or the
+projector has observed the block at its current generation and reports no open
+checks. A block the projector has not yet observed therefore blocks, so a hold
+recorded just before an allocation pass takes effect at once. The allocator
+never trusts status alone: it does not treat a missing or stale `openChecks` as
+no open checks.
+
 The projector marks a check closed from that evidence and keeps the machine
-`Quarantined` while any check is open. A machine with all checks closed is no
-longer blocked by the quarantine, and its state follows from the rest of the
-evidence. The allocator reads the open checks: a block with none open does not
-block supply. Removing the finished block is housekeeping and changes no
-allocation outcome.
+`Held` while any check is open. A machine with all checks closed is no
+longer blocked by the supply hold, and its state follows from the rest of the
+evidence. Removing the finished block is housekeeping and changes no allocation
+outcome.
 
 A check can become impossible to meet, for example when the Device is later
-retired. The person who may clear a quarantine may then remove that check. The
+retired. The person who may clear a supply hold may then remove that check. The
 removal is recorded in `removedChecks` with who removed it, why, and the second
 person who approved it, under the same rule as `PersonReview`. A block on
 capacity whose Device is Retired or removed ends with the capacity record,
@@ -224,22 +242,27 @@ normal, including its wipe, and custody finishes at `None` as it does today.
 The machine stays out of supply after release because the capacity still
 carries the block. The release wipe closes `WipeVerified` when it finishes
 with verified evidence after the block is recorded, so a wipe already running
-at that moment counts. Commissioning, wipe, and recovery then run under the
-admission rules the contract already has: staff commission from `None`, and
+at that moment counts. A wipe that fails, or whose outcome is unknown, leaves
+the check open, and under the contract it holds the release, so the server
+cannot return to `None` until a later wipe the contract admits succeeds.
+Commissioning, wipe, and recovery then run under the admission rules the
+contract already has: staff commission from `None`, and
 recovery settles any hold. If the release wipe finished before the block was
 recorded, or the holder is `None` or `Service`, `WipeVerified` is refused at
 admission, and the block uses the other checks.
 
 #### Safety rules
 
+- The allocator reads the supply hold block itself. A block it cannot show to be
+  fully closed, including one the projector has not yet observed, blocks supply.
 - No action writes a capacity condition. `Prepared`, `Healthy`, and `Available`
   stay derived from evidence by the projector, and the allocator evaluates the
   evidence itself.
-- Offering never skips commissioning. Clearing a quarantine never skips a
+- Offering never skips commissioning. Clearing a supply hold never skips a
   required wipe or release gate.
-- Quarantine never writes custody, never adds a holder, and never admits an
+- A supply hold never writes custody, never adds a holder, and never admits an
   operation the contract refuses.
-- A finished quarantine returns a server to the state its evidence supports. It
+- A finished supply hold returns a server to the state its evidence supports. It
   can still be `Cleaning`, `Commissioning`, or `Withdrawn`.
 - An action that cannot be recorded leaves the server out of supply. An
   unknown outcome is never treated as ready.
@@ -253,13 +276,13 @@ are provisional.
 | --- | --- | --- | --- |
 | Offer | Capacity allocation policy | Capacity operator | Existing update permission on capacity. Subject to the registration checks. |
 | Withdraw | Capacity allocation policy | Capacity operator | Same permission. Always allowed. |
-| Quarantine | Capacity quarantine block (spec) | Staff recovery operator | Separate permission on the capacity's quarantine part, so IAM can grant it without offer. The capacity operator does not hold it unless IAM grants it. A server that has a customer or a recovery hold is still accepted. Registration checks do not apply. |
-| Review a quarantine | Capacity quarantine `reviewedBy` | Staff recovery operator other than `setBy` | Satisfies `PersonReview`. |
-| Close a quarantine check | Capacity status `openChecks` | Projector, from evidence | Staff cannot write it. |
-| Remove a finished quarantine | Capacity quarantine block (spec) | Same permission as quarantine | Allowed once `openChecks` is empty. Removing a check that can no longer be met needs a second person. |
+| Supply hold | Capacity supply hold block (spec) | Staff recovery operator | Separate permission on the capacity's supply hold part, so IAM can grant it without offer. The capacity operator does not have it unless IAM grants it. A server that has a customer or a recovery hold is still accepted. Registration checks do not apply. |
+| Review a supply hold | Capacity supply hold `reviewedBy` | Staff recovery operator other than `setBy` | Satisfies `PersonReview`. |
+| Close a supply hold check | Capacity status `openChecks` | Projector, from evidence | Staff cannot write it. |
+| Remove a finished supply hold | Capacity supply hold block (spec) | Same permission as supply hold | Allowed once `openChecks` is empty. Removing a check that can no longer be met needs a second person. |
 | Read the supply view | None | Staff roles that read capacity | Customer identity needs the separate role that reads MachineAllocations. |
 
-Withdraw and quarantine must always be possible, even for a person who cannot
+Withdraw and supply hold must always be possible, even for a person who cannot
 offer. Reducing supply is the safe direction.
 
 ### Where the view is computed and stored
@@ -272,7 +295,7 @@ rather than adding a second computing component.
 | Surface | Kind | Writer | Readers |
 | --- | --- | --- | --- |
 | Allocation policy, pool label | Capacity spec | Capacity operator | Projector, allocator |
-| Quarantine block | Capacity spec, quarantine part | Staff recovery operator | Projector, allocator |
+| Supply hold block | Capacity spec, supply hold part | Staff recovery operator | Projector, allocator |
 | Per-machine supply state, reason, `openChecks` | Capacity status | Projector | Staff, summary |
 | Per-site and pool counts | `CapacitySummary` status (provisional) | Projector | Staff |
 
@@ -299,7 +322,7 @@ status:
     Cleaning: 2
     Recovery: 1
     Commissioning: 2
-    Quarantined: 1
+    Held: 1
     Withdrawn: 1
     Retired: 0
     Unknown: 0
@@ -334,7 +357,7 @@ The provider portal and CLI show:
 1. A table of site and pool rows with one column per state.
 2. For each row, the machines in each unavailable state with reason, who or
    what is blocking, how long, and the checks that remain.
-3. For a quarantined machine, the reason, who set it, and `openChecks`.
+3. For a held machine, the reason, who set it, and `openChecks`.
 
 The view reads the summary for counts and lists capacity records for machines.
 It does not read customer records.
@@ -349,32 +372,39 @@ These tests are required and not implemented:
   the machine is cleaned and shows `Withdrawn`.
 - Offering a never-commissioned machine shows `Commissioning`, not `Available`.
 - A hand-edited summary or capacity status does not change allocation.
-- Quarantining an allocated machine leaves the customer running and custody
-  unchanged. After release, custody finishes at `None`, and the machine stays
-  out of supply while any check is open.
-- A quarantine with `WipeVerified` set during an allocation closes that check
+- Placing a supply hold on an allocated machine leaves the customer running and
+  custody unchanged. After release, custody finishes at `None`, and the
+  machine stays out of supply while any check is open.
+- A supply hold with `WipeVerified` set during an allocation closes that check
   from the release wipe and from no earlier evidence.
-- A quarantine with `WipeVerified` set while the release wipe is in progress
+- A supply hold with `WipeVerified` set while the release wipe is in progress
   closes that check when the wipe finishes with verified evidence. The same
   request is refused after the wipe has finished or when the holder is `None`
   or `Service`.
-- A quarantine requiring `Recommissioned` on a Retired Device is refused.
+- A supply hold requiring `Recommissioned` on a Retired Device is refused.
 - A check that can no longer be met is removed only with who and why recorded
   and a second person, and a block on capacity of a Retired Device ends with the
   capacity record.
-- A machine that fails offer registration can still be quarantined.
-- A block with no open checks does not block the allocator before staff remove
-  it.
-- A quarantine with `Recommissioned` set on a machine in `None` closes only
+- A machine that fails offer registration can still be held.
+- A supply hold recorded just before an allocation pass, before any projector
+  pass, blocks that pass. The allocator does not wait for `openChecks`.
+- A hold whose checks are all closed by evidence the allocator re-evaluates, or
+  that the projector reports closed at the hold's current generation, stops
+  blocking before staff remove it.
+- A failed or unknown release wipe does not close `WipeVerified` and does not
+  count as finished for the admission refusal. The check closes only when a
+  later wipe the contract admits succeeds with verified evidence, and a
+  server retired instead ends the hold with the capacity record.
+- A supply hold with `Recommissioned` set on a machine in `None` closes only
   after a commissioning admitted from `None` succeeds under the current plan.
-- A quarantine requiring `WipeVerified` on a machine in `None` with no hold is
+- A supply hold requiring `WipeVerified` on a machine in `None` with no hold is
   refused, because the contract admits no wipe there.
 - Every check can be satisfied without a custody holder change or an operation
   the device operations contract refuses.
-- A quarantine with no checks, or with an unknown check, is refused.
+- A supply hold with no checks, or with an unknown check, is refused.
 - A caller cannot set `setBy` or `reviewedBy` to another identity, set
   `reviewedBy` equal to `setBy`, or change either once set.
-- The requester of a quarantine cannot satisfy its `PersonReview` check.
+- The requester of a supply hold cannot satisfy its `PersonReview` check.
 - An unreachable cleaning policy owner makes machines `Unknown`, not `Available`.
 - Deleting and rebuilding a summary reproduces the same counts.
 - Two classes selecting one pool never count a machine twice.
@@ -392,23 +422,24 @@ These tests are required and not implemented:
 
 These need a person's decision.
 
-1. **Who may clear quarantine?** Is the projector closing evidence checks
+1. **Who may clear a supply hold?** Is the projector closing evidence checks
    automatically enough, or must a person always confirm? Does the
    `PersonReview` check need a second person, as commissioning approval may?
-2. **Does evidence alone end a quarantine?** Quarantine lives on the capacity
+2. **Does evidence alone end a supply hold?** A supply hold lives on the capacity
    record, not in custody. The remaining question is whether a block with every
-   check closed stops blocking by itself, as drafted (the allocator reads open
-   checks, and removal is housekeeping), or stays until staff remove it. Staff
-   removal gives a person the last say but lets a stale block hide supply.
+   check closed stops blocking by itself, as drafted (the allocator
+   re-evaluates the evidence or reads the projector at the hold's generation,
+   and removal is housekeeping), or stays until staff remove it. Staff removal
+   gives a person the last say but lets a stale block hide supply.
 3. **Withdrawn versus never offered.** Should the view separate machines that
    were withdrawn from machines never offered? The policy value cannot tell
    them apart without recording history.
-4. **Who may quarantine?** Drafted as the staff recovery operator only. Should
-   the capacity operator role also be able to?
+4. **Who may place a supply hold?** Drafted as the staff recovery operator only.
+   Should the capacity operator role also be able to?
 5. **Summary freshness limit.** What age makes counts stale in the view?
 6. **Class view.** Should the view list classes at all, given overlap, or only
    pools?
-7. **Quarantine reasons.** Is a fixed reason list enough, or do operators need
+7. **Supply hold reasons.** Is a fixed reason list enough, or do operators need
    free text? Free text may carry sensitive detail.
 
 ## Implementation history
@@ -418,7 +449,7 @@ These need a person's decision.
 ## Drawbacks
 
 - The projector gains another output and must stay correct as states are added.
-- Quarantine adds a field to the capacity spec, which the allocator and
+- A supply hold adds a field to the capacity spec, which the allocator and
   projector must both honor.
 - A pool-keyed summary cannot answer class questions exactly where classes
   overlap.
@@ -431,7 +462,7 @@ These need a person's decision.
   would duplicate the projector's evidence reads.
 - **Store counts in a database.** The design already avoids one, and a database
   adds a second source of truth that can drift.
-- **Quarantine as a custody hold.** A hold would need a new holder or a move
+- **A supply hold as a custody hold.** A hold would need a new holder or a move
   out of `Release`, and the device operations contract admits commissioning
   only from `None`. That would change a contract this proposal does not own.
 - **Let an offer set `Available`.** A person could then make an unprepared
@@ -445,4 +476,5 @@ These need a person's decision.
 [power-issue]: https://github.com/datum-cloud/fleet/issues/117
 [registration]: https://github.com/datum-cloud/fleet/pull/201
 [device-ops]: ../device-operations/README.md
+[lifecycle]: ../machine-lifecycle/README.md
 [capacity-retired]: https://github.com/datum-cloud/fleet/pull/201
