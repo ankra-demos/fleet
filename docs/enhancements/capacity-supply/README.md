@@ -71,8 +71,9 @@ See [Out of scope](#out-of-scope).
 Four parts, each using records Fleet already has or proposes:
 
 1. **Supply state.** The capacity projector classifies each registered machine
-   into exactly one state with a reason and the checks that remain. It already
-   writes the capacity conditions from evidence.
+   into exactly one state with a reason and the checks that remain. The
+   projector proposed in [#200][pr-status] writes the capacity conditions from
+   evidence.
 2. **Actions.** Offer and withdraw change the capacity's allocation policy.
    A supply hold adds a block with required checks to the capacity.
 3. **Summary.** The projector also writes a small count per site and pool.
@@ -135,9 +136,11 @@ evidence. It can be recorded at any time, and it never changes custody.
 #### Offer
 
 Offer sets the capacity's allocation policy to `Enabled`. Registered capacity
-starts `Disabled`, and the [registration rules][registration] already require
-an `Active` Device, a pool label, and a resolving cleaning policy before the
-update is admitted. Offering does not require commissioning.
+starts `Disabled`, and the registration rules proposed in [#201][registration]
+require an `Active` Device, a pool label, and a resolving cleaning policy before
+the update is admitted. On main, stage 1 still denies every update of
+inventory-backed capacity, so offer and withdraw depend on that proposal.
+Offering does not require commissioning.
 
 Offer changes intent only. The machine is `Available` only after the projector
 finds it `Prepared`, `Healthy`, free, and not held. An offered
@@ -156,7 +159,7 @@ withdraws that selection, as it does today.
 #### Supply hold
 
 A supply hold records that a machine must not be offered until named checks have
-evidence. It is proposed. It lives on the capacity record, which already decides
+evidence. It is proposed. It lives on the capacity record, which decides
 whether a machine is offered, and it never holds custody. Custody keeps its
 current holder, its fence, and its admission rules, so a supply hold adds no
 holder, no transition, and no change to the [device operations
@@ -196,6 +199,24 @@ that sets that field. It refuses a value that differs from the caller, refuses
 `reviewedBy` equal to `setBy`, and refuses any change to either once set. A
 block with no checks, an unknown check, or a check that cannot be satisfied for
 this machine is refused.
+
+Each `removedChecks` entry follows the same rule. Admission stamps `removedBy`
+from the caller of the write that adds the entry, and `approvedBy` from the
+caller of the write that sets that field. It refuses a value that differs from
+the caller, refuses `approvedBy` equal to `removedBy`, and refuses any change to
+either once set. It refuses removing the whole block while any check is open: a
+check is closed by evidence or by a recorded removal, never by deleting the
+block.
+
+Kubernetes RBAC cannot grant write on one field of a spec, so RBAC alone would
+let the capacity operator edit or drop the block in the same write that offers
+or withdraws. Admission closes that gap. It rejects any add, change, or removal
+of the `supplyHold` part from a caller who lacks the separate supply hold
+permission, and it leaves writes that do not touch the part unaffected. The
+permission is a distinct verb on a resource named for the supply hold, which
+admission checks with an authorization review of the caller. A subresource with
+its own verb is the alternative if admission cannot carry this. The same
+admission covers the `reviewedBy`, `removedChecks`, and removal writes.
 
 Setting or editing a supply hold, like withdraw, does not require the
 registration checks that offering requires: an Active Device, a pool label, and
@@ -274,12 +295,12 @@ are provisional.
 
 | Action | Record changed | Role | Notes |
 | --- | --- | --- | --- |
-| Offer | Capacity allocation policy | Capacity operator | Existing update permission on capacity. Subject to the registration checks. |
+| Offer | Capacity allocation policy | Capacity operator | Update permission on capacity, proposed in #201. Subject to the registration checks. |
 | Withdraw | Capacity allocation policy | Capacity operator | Same permission. Always allowed. |
-| Supply hold | Capacity supply hold block (spec) | Staff recovery operator | Separate permission on the capacity's supply hold part, so IAM can grant it without offer. The capacity operator does not have it unless IAM grants it. A server that has a customer or a recovery hold is still accepted. Registration checks do not apply. |
+| Supply hold | Capacity supply hold block (spec) | Staff recovery operator | Separate supply hold permission, enforced by admission, which rejects any add, change, or removal of the part from a caller without it. IAM can grant it without offer. The capacity operator does not have it unless IAM grants it. A server that has a customer or a recovery hold is still accepted. Registration checks do not apply. |
 | Review a supply hold | Capacity supply hold `reviewedBy` | Staff recovery operator other than `setBy` | Satisfies `PersonReview`. |
 | Close a supply hold check | Capacity status `openChecks` | Projector, from evidence | Staff cannot write it. |
-| Remove a finished supply hold | Capacity supply hold block (spec) | Same permission as supply hold | Allowed once `openChecks` is empty. Removing a check that can no longer be met needs a second person. |
+| Remove a finished supply hold | Capacity supply hold block (spec) | Same permission as supply hold | Allowed once `openChecks` is empty. Admission refuses removal while any check is open. Removing a check that can no longer be met needs a second person. |
 | Read the supply view | None | Staff roles that read capacity | Customer identity needs the separate role that reads MachineAllocations. |
 
 Withdraw and supply hold must always be possible, even for a person who cannot
@@ -287,15 +308,15 @@ offer. Reducing supply is the safe direction.
 
 ### Where the view is computed and stored
 
-The capacity projector already computes capacity conditions from evidence and
-is the only writer of registered capacity status. Custody is not written by
-anything in this proposal. This proposal extends it
-rather than adding a second computing component.
+The capacity projector proposed in [#200][pr-status] computes capacity
+conditions from evidence and is the only writer of registered capacity status.
+Custody is not written by anything in this proposal. This proposal extends the
+projector rather than adding a second computing component.
 
 | Surface | Kind | Writer | Readers |
 | --- | --- | --- | --- |
-| Allocation policy, pool label | Capacity spec | Capacity operator | Projector, allocator |
-| Supply hold block | Capacity spec, supply hold part | Staff recovery operator | Projector, allocator |
+| Allocation policy, pool label | Capacity spec | Capacity operator, who cannot touch the supply hold part | Projector, allocator |
+| Supply hold block | Capacity spec, supply hold part | Staff recovery operator, enforced by admission | Projector, allocator |
 | Per-machine supply state, reason, `openChecks` | Capacity status | Projector | Staff, summary |
 | Per-site and pool counts | `CapacitySummary` status (provisional) | Projector | Staff |
 
@@ -306,7 +327,7 @@ subtracting, so a missed event cannot cause lasting drift. No count is stored
 anywhere else, and no SQL or other database is involved.
 
 ```yaml
-apiVersion: fleet.datumapis.com/v1alpha1
+apiVersion: metal.datumapis.com/v1alpha1   # group as on main; version provisional
 kind: CapacitySummary
 metadata:
   name: site-example-a-pool-standard
@@ -402,6 +423,13 @@ These tests are required and not implemented:
 - Every check can be satisfied without a custody holder change or an operation
   the device operations contract refuses.
 - A supply hold with no checks, or with an unknown check, is refused.
+- A capacity operator write cannot add, edit, or remove a supply hold, including
+  in the same write that offers or withdraws.
+- A new supply hold with no projected status blocks allocation.
+- Removing the whole block while any check is open is refused.
+- `removedBy` and `approvedBy` are stamped from the caller, a mismatch is
+  refused, `approvedBy` equal to `removedBy` is refused, and neither changes
+  once set.
 - A caller cannot set `setBy` or `reviewedBy` to another identity, set
   `reviewedBy` equal to `setBy`, or change either once set.
 - The requester of a supply hold cannot satisfy its `PersonReview` check.
