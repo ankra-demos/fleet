@@ -73,10 +73,3 @@ failure blocks the target until restart; do not automate repeated restarts to
 bypass lockout protection. Disabling means removing only this scrape and setting
 this Deployment to zero, not disabling the shared agent, gateway, or other users.
 Retained operator history is not removed by stopping collection.
-
-## Reviewer identity evidence
-
-Evan Vetere maps to GitHub `ecv`: Fleet PR 228 is authored by `ecv`, with head
-`bee02d738bc0014b840ff528e18eb9be0b564908`; that local commit identifies Evan
-Vetere (`ecv@datum.net`). The reviewed PR's approval is by `kevwilliams`, not
-Evan. This establishes author identity, not a telemetry review or approval.
