@@ -130,6 +130,7 @@ type AssetRecord struct {
 	ExternalHold            ExternalHoldRef            `json:"externalHold,omitempty"`
 	BindingID               string                     `json:"bindingID"`
 	Epoch                   int64                      `json:"epoch"`
+	ActivatedAt             *metav1.Time               `json:"activatedAt,omitempty"`
 	FenceToken              string                     `json:"fenceToken"`
 	CurrentInstallationName string                     `json:"currentInstallationName"`
 	ActiveOperationID       string                     `json:"activeOperationID,omitempty"`
@@ -1994,6 +1995,9 @@ func appendObservationIndexes(route *PrivateRecordRoute, observation fleetnetwor
 }
 
 func validateAssetRecord(r *AssetRecord) error {
+	if r.ActivatedAt != nil && (r.ActivatedAt.IsZero() || !r.ActivatedAt.Time.After(time.Unix(0, 0)) || r.State == AssetPreparing) {
+		return ErrRecordInvalid
+	}
 	if r.SchemaVersion != recordSchemaVersion || r.AssetID == "" || r.MachineNamespace == "" || r.MachineName == "" || r.MachineUID == "" || r.ClaimNamespace == "" || r.ClaimName == "" || r.ClaimUID == "" || !r.ClaimScope.Valid() || r.ClassUID == "" || r.ProfileUID == "" || r.LocalClassUID == "" || r.LocalProfileUID == "" || r.BindingID == "" || r.Epoch < 1 || r.FenceToken == "" || r.CurrentInstallationName == "" {
 		return ErrRecordInvalid
 	}

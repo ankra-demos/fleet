@@ -1,0 +1,357 @@
+package collector
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const fleetMaxBody = 2 << 20
+const fleetMaxRequests = 128
+const fleetMaxMembers = 1024
+
+var errFleetRead = errors.New("hardware collection unavailable")
+
+type FleetTarget struct {
+	Endpoint          string `json:"endpoint"`
+	Username          string `json:"username"`
+	Password          string `json:"password"`
+	CAFile            string `json:"ca_file,omitempty"`
+	SPKISHA256        string `json:"spki_sha256,omitempty"`
+	ReadOnlyQualified bool   `json:"read_only_qualified"`
+	SystemPath        string `json:"system_path"`
+	ChassisPath       string `json:"chassis_path"`
+}
+
+type FleetCollector struct {
+	target      FleetTarget
+	base        *url.URL
+	client      *http.Client
+	metrics     *Collector
+	gate        chan struct{}
+	mu          sync.Mutex
+	authBlocked bool
+	timeout     time.Duration
+}
+
+func NewFleetCollector(target FleetTarget, roots *x509.CertPool, timeout time.Duration) (*FleetCollector, error) {
+	base, err := url.Parse(target.Endpoint)
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || (base.Path != "" && base.Path != "/") || !target.ReadOnlyQualified || target.Username == "" || target.Password == "" || strings.Contains(target.Username, ":") || timeout <= 0 || timeout > 2*time.Minute {
+		return nil, errors.New("invalid or unqualified hardware target")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	if target.SPKISHA256 != "" {
+		pin, decodeErr := hex.DecodeString(target.SPKISHA256)
+		if decodeErr != nil || len(pin) != sha256.Size {
+			return nil, errors.New("invalid hardware public key pin")
+		}
+		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return errFleetRead
+			}
+			certificate := state.PeerCertificates[0]
+			digest := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
+			now := time.Now()
+			if subtle.ConstantTimeCompare(pin, digest[:]) != 1 || now.Before(certificate.NotBefore) || now.After(certificate.NotAfter) {
+				return errFleetRead
+			}
+			return nil
+		}
+	}
+	collector := &FleetCollector{
+		target: target, base: base, timeout: timeout, gate: make(chan struct{}, 1), metrics: NewCollector(),
+		client: &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return errFleetRead },
+			Transport:     &http.Transport{TLSClientConfig: tlsConfig, MaxConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, ResponseHeaderTimeout: timeout, MaxResponseHeaderBytes: 16 << 10},
+		},
+	}
+	if _, err := collector.resolve(base, target.SystemPath); err != nil {
+		return nil, err
+	}
+	if _, err := collector.resolve(base, target.ChassisPath); err != nil {
+		return nil, err
+	}
+	return collector, nil
+}
+
+func (collector *FleetCollector) resolve(from *url.URL, link string) (*url.URL, error) {
+	reference, err := url.Parse(link)
+	if err != nil || link == "" || reference.User != nil || reference.Fragment != "" || strings.Contains(reference.Path, "\\") {
+		return nil, errFleetRead
+	}
+	resolved := from.ResolveReference(reference)
+	clean := path.Clean(resolved.Path)
+	if resolved.Scheme != collector.base.Scheme || resolved.Host != collector.base.Host || (clean != "/redfish/v1" && !strings.HasPrefix(clean, "/redfish/v1/")) || resolved.RawPath != "" || clean != strings.TrimSuffix(resolved.Path, "/") {
+		return nil, errFleetRead
+	}
+	return resolved, nil
+}
+
+type fleetRead struct {
+	collector *FleetCollector
+	ctx       context.Context
+	requests  int
+}
+
+func (read *fleetRead) get(from *url.URL, link string, result any) (*url.URL, error) {
+	endpoint, err := read.collector.resolve(from, link)
+	if err != nil || read.requests >= fleetMaxRequests {
+		return nil, errFleetRead
+	}
+	read.requests++
+	request, err := http.NewRequestWithContext(read.ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, errFleetRead
+	}
+	request.SetBasicAuth(read.collector.target.Username, read.collector.target.Password)
+	request.Header.Set("Accept", "application/json")
+	response, err := read.collector.client.Do(request)
+	if err != nil {
+		return nil, errFleetRead
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		read.collector.mu.Lock()
+		read.collector.authBlocked = true
+		read.collector.mu.Unlock()
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, errFleetRead
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, fleetMaxBody+1))
+	if err != nil || len(body) > fleetMaxBody || json.Unmarshal(body, result) != nil {
+		return nil, errFleetRead
+	}
+	return endpoint, nil
+}
+
+func (read *fleetRead) members(from *url.URL, link string) ([]string, error) {
+	var members []string
+	seenPages, seenMembers := map[string]bool{}, map[string]bool{}
+	expected := -1
+	for link != "" {
+		var page struct {
+			Members []Odata `json:"Members"`
+			Count   *int    `json:"Members@odata.count"`
+			Next    string  `json:"Members@odata.nextLink"`
+		}
+		endpoint, err := read.collector.resolve(from, link)
+		if err != nil || seenPages[endpoint.String()] || len(seenPages) >= 16 {
+			return nil, errFleetRead
+		}
+		seenPages[endpoint.String()] = true
+		if _, err := read.get(from, link, &page); err != nil {
+			return nil, err
+		}
+		if page.Members == nil {
+			return nil, errFleetRead
+		}
+		if page.Count != nil {
+			if *page.Count < 0 || *page.Count > fleetMaxMembers || (expected >= 0 && *page.Count != expected) {
+				return nil, errFleetRead
+			}
+			expected = *page.Count
+		}
+		for _, member := range page.Members {
+			resolved, err := read.collector.resolve(endpoint, member.OdataId)
+			if err != nil || seenMembers[resolved.String()] || len(members) >= fleetMaxMembers {
+				return nil, errFleetRead
+			}
+			seenMembers[resolved.String()] = true
+			members = append(members, resolved.String())
+		}
+		from, link = endpoint, page.Next
+	}
+	if expected >= 0 && expected != len(members) {
+		return nil, errFleetRead
+	}
+	return members, nil
+}
+
+type fleetThermal struct {
+	FansNext          string `json:"Fans@odata.nextLink"`
+	TemperaturesNext  string `json:"Temperatures@odata.nextLink"`
+	FansCount         *int   `json:"Fans@odata.count"`
+	TemperaturesCount *int   `json:"Temperatures@odata.count"`
+	Fans              []struct {
+		Fan
+		Reading        *float64 `json:"Reading"`
+		CurrentReading *float64 `json:"CurrentReading"`
+	} `json:"Fans"`
+	Temperatures []struct {
+		Temperature
+		ReadingCelsius *float64 `json:"ReadingCelsius"`
+	} `json:"Temperatures"`
+}
+
+func fleetHealthKnown(health string) bool {
+	return health == "OK" || health == "Warning" || health == "Critical"
+}
+
+func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metric, bool, error) {
+	read := fleetRead{collector: collector, ctx: ctx}
+	var root V1Response
+	rootURL, err := read.get(collector.base, "/redfish/v1/", &root)
+	if err != nil {
+		return nil, false, err
+	}
+	systems, err := read.members(rootURL, root.Systems.OdataId)
+	if err != nil {
+		return nil, false, err
+	}
+	chassis, err := read.members(rootURL, root.Chassis.OdataId)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, selection := range []struct {
+		selected string
+		members  []string
+	}{{collector.target.SystemPath, systems}, {collector.target.ChassisPath, chassis}} {
+		selected, err := collector.resolve(collector.base, selection.selected)
+		if err != nil {
+			return nil, false, err
+		}
+		found := false
+		for _, member := range selection.members {
+			if member == selected.String() {
+				found = true
+			}
+		}
+		if !found {
+			return nil, false, errFleetRead
+		}
+	}
+	var system SystemResponse
+	if _, err := read.get(collector.base, collector.target.SystemPath, &system); err != nil {
+		return nil, false, err
+	}
+	var enclosure ChassisResponse
+	chassisURL, err := read.get(collector.base, collector.target.ChassisPath, &enclosure)
+	if err != nil {
+		return nil, false, err
+	}
+	var thermal fleetThermal
+	if _, err := read.get(chassisURL, enclosure.Thermal.OdataId, &thermal); err != nil {
+		return nil, false, err
+	}
+	if len(thermal.Fans)+len(thermal.Temperatures) > fleetMaxMembers {
+		return nil, false, errFleetRead
+	}
+	if thermal.FansNext != "" || thermal.TemperaturesNext != "" || (thermal.FansCount != nil && *thermal.FansCount != len(thermal.Fans)) || (thermal.TemperaturesCount != nil && *thermal.TemperaturesCount != len(thermal.Temperatures)) {
+		return nil, false, errFleetRead
+	}
+	metrics := make(chan prometheus.Metric, 2*fleetMaxMembers+1)
+	complete := fleetHealthKnown(system.Status.Health) && len(thermal.Fans) > 0 && len(thermal.Temperatures) > 0
+	if fleetHealthKnown(system.Status.Health) {
+		collector.metrics.NewSystemHealth(metrics, &system)
+	}
+	seen := map[string]bool{}
+	for _, temperature := range thermal.Temperatures {
+		if temperature.Status.State != StateEnabled || temperature.ReadingCelsius == nil || temperature.MemberId == "" {
+			complete = false
+			continue
+		}
+		key := "temperature:" + temperature.MemberId
+		if seen[key] {
+			return nil, false, errFleetRead
+		}
+		seen[key] = true
+		collector.metrics.NewSensorsTemperature(metrics, *temperature.ReadingCelsius, temperature.MemberId, temperature.Name, temperature.PhysicalContext, "celsius")
+	}
+	for _, fan := range thermal.Fans {
+		if fan.Status.State != StateEnabled || fan.MemberId == "" {
+			complete = false
+			continue
+		}
+		key := "fan:" + fan.MemberId
+		if seen[key] {
+			return nil, false, errFleetRead
+		}
+		seen[key] = true
+		if fleetHealthKnown(fan.Status.Health) {
+			collector.metrics.NewSensorsFanHealth(metrics, fan.MemberId, fan.GetName(), fan.Status.Health)
+		} else {
+			complete = false
+		}
+		reading := fan.Reading
+		if reading == nil {
+			reading = fan.CurrentReading
+		}
+		if reading == nil || *reading < 0 || fan.GetUnits() != "RPM" {
+			complete = false
+			continue
+		}
+		collector.metrics.NewSensorsFanSpeed(metrics, *reading, fan.MemberId, fan.GetName(), "rpm")
+	}
+	close(metrics)
+	result := make([]prometheus.Metric, 0, len(metrics))
+	for metric := range metrics {
+		result = append(result, metric)
+	}
+	return result, complete, nil
+}
+
+func (collector *FleetCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- collector.metrics.SystemHealth
+	ch <- collector.metrics.SensorsFanSpeed
+	ch <- collector.metrics.SensorsFanHealth
+	ch <- collector.metrics.SensorsTemperature
+	for _, name := range []string{"collection_success", "coverage_complete", "collection_started_timestamp_seconds"} {
+		ch <- fleetDiagnostic(name)
+	}
+}
+
+func fleetDiagnostic(name string) *prometheus.Desc {
+	return prometheus.NewDesc("fleet_hardware_"+name, "Current scrape evidence; not allocation or hardware readiness.", nil, nil)
+}
+
+func (collector *FleetCollector) Collect(ch chan<- prometheus.Metric) {
+	started := time.Now()
+	success, complete := 0.0, 0.0
+	defer func() {
+		ch <- prometheus.MustNewConstMetric(fleetDiagnostic("collection_success"), prometheus.GaugeValue, success)
+		ch <- prometheus.MustNewConstMetric(fleetDiagnostic("coverage_complete"), prometheus.GaugeValue, complete)
+	}()
+	select {
+	case collector.gate <- struct{}{}:
+		defer func() { <-collector.gate }()
+	default:
+		return
+	}
+	collector.mu.Lock()
+	blocked := collector.authBlocked
+	collector.mu.Unlock()
+	if blocked {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), collector.timeout)
+	defer cancel()
+	metrics, covered, err := collector.collect(ctx)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	success = 1
+	if covered {
+		complete = 1
+	}
+	for _, metric := range metrics {
+		ch <- metric
+	}
+	ch <- prometheus.MustNewConstMetric(fleetDiagnostic("collection_started_timestamp_seconds"), prometheus.GaugeValue, float64(started.UnixNano())/1e9)
+}

@@ -1,0 +1,16 @@
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+ARG TARGETOS TARGETARCH
+RUN apk add --no-cache git
+WORKDIR /src
+RUN git init . && git fetch --depth=1 https://github.com/mrlhansen/idrac_exporter.git db4e371ea81fcb05b745b45944561025429c6b4b \
+ && test "$(git rev-parse FETCH_HEAD)" = db4e371ea81fcb05b745b45944561025429c6b4b \
+ && git archive FETCH_HEAD | tar -x
+COPY third_party/idrac_exporter/overlay/ /overlay/
+RUN find /overlay -name '*.go.txt' | while read file; do relative=${file#/overlay/}; destination=/src/${relative%.txt}; mkdir -p "$(dirname "$destination")"; cp "$file" "$destination"; done
+RUN go test -mod=readonly ./internal/collector ./cmd/fleet-telemetry \
+ && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -mod=readonly -trimpath -ldflags='-s -w' -o /out/fleet-hardware-telemetry ./cmd/fleet-telemetry
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/fleet-hardware-telemetry /fleet-hardware-telemetry
+COPY --from=build /src/LICENSE /usr/share/licenses/idrac_exporter/LICENSE
+ENTRYPOINT ["/fleet-hardware-telemetry"]

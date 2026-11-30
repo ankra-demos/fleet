@@ -1,0 +1,146 @@
+package main
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"time"
+
+	"github.com/mrlhansen/idrac_exporter/internal/collector"
+	"github.com/mrlhansen/idrac_exporter/internal/config"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+type settings struct {
+	Targets map[string]collector.FleetTarget `json:"targets"`
+}
+
+func readSettings(filename string) (settings, error) {
+	var result settings
+	file, err := os.Open(filename)
+	if err != nil {
+		return result, errors.New("cannot open hardware configuration")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0007 != 0 {
+		return result, errors.New("hardware configuration must be a restricted regular file")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+	if err != nil || len(body) > 1<<20 {
+		return result, errors.New("cannot read hardware configuration")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&result) != nil || decoder.Decode(new(any)) != io.EOF || len(result.Targets) == 0 || len(result.Targets) > 256 {
+		return result, errors.New("invalid hardware configuration")
+	}
+	return result, nil
+}
+
+func handler(settings settings, timeout time.Duration) (http.Handler, error) {
+	config.Config = config.NewConfig()
+	config.Config.MetricsPrefix = "idrac"
+	handlers := map[string]http.Handler{}
+	ids := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	endpoints := map[string]bool{}
+	for id, target := range settings.Targets {
+		if !ids.MatchString(id) || endpoints[target.Endpoint] {
+			return nil, errors.New("invalid or duplicate hardware target")
+		}
+		endpoints[target.Endpoint] = true
+		var roots *x509.CertPool
+		if target.CAFile != "" {
+			if target.SPKISHA256 != "" {
+				return nil, errors.New("choose CA trust or a public key pin")
+			}
+			data, err := os.ReadFile(target.CAFile)
+			if err != nil {
+				return nil, errors.New("cannot read hardware CA")
+			}
+			roots = x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(data) {
+				return nil, errors.New("invalid hardware CA")
+			}
+		}
+		client, err := collector.NewFleetCollector(target, roots, timeout)
+		if err != nil {
+			return nil, err
+		}
+		registry := prometheus.NewRegistry()
+		if registry.Register(client) != nil {
+			return nil, errors.New("cannot register hardware collector")
+		}
+		handlers[id] = promhttp.HandlerFor(registry, promhttp.HandlerOpts{MaxRequestsInFlight: 1})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/scrape", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		query, err := urlQuery(request)
+		if err != nil {
+			http.Error(writer, "invalid target selection", http.StatusBadRequest)
+			return
+		}
+		selected := handlers[query]
+		if selected == nil {
+			http.Error(writer, "target unavailable", http.StatusNotFound)
+			return
+		}
+		selected.ServeHTTP(writer, request)
+	})
+	return mux, nil
+}
+
+func urlQuery(request *http.Request) (string, error) {
+	query, err := url.ParseQuery(request.URL.RawQuery)
+	if err != nil || len(query) != 1 || len(query["target"]) != 1 || query.Get("target") == "" {
+		return "", errors.New("invalid target")
+	}
+	return query.Get("target"), nil
+}
+
+func run() error {
+	filename := flag.String("config", "", "Path to restricted JSON configuration on memory-backed storage")
+	listen := flag.String("listen", "127.0.0.1:9348", "Listen address; restrict remote access to the scraper")
+	timeout := flag.Duration("timeout", 45*time.Second, "Whole target scrape deadline, at most two minutes")
+	flag.Parse()
+	settings, err := readSettings(*filename)
+	if err != nil {
+		return err
+	}
+	mux, err := handler(settings, *timeout)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: *timeout + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	if server.ListenAndServe() != nil {
+		return errors.New("hardware HTTP server stopped")
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+}

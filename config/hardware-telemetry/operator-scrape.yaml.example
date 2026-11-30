@@ -1,0 +1,23 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMStaticScrape
+metadata:
+  name: fleet-hardware-telemetry
+  namespace: fleet-bmc-gateway
+spec:
+  jobName: fleet-hardware-telemetry
+  targetEndpoints:
+    - targets:
+        - fleet-hardware-telemetry.fleet-bmc-gateway.svc.cluster.local:9348
+      path: /scrape
+      params:
+        target: [REPLACE_WITH_CONFIGURED_OPAQUE_ID]
+      interval: 60s
+      scrapeTimeout: 55s
+      honorLabels: false
+      labels:
+        device_uid: REPLACE_WITH_VERIFIED_DEVICE_UID
+        site: REPLACE_WITH_VERIFIED_SITE
+      metricRelabelConfigs:
+        - action: keep
+          sourceLabels: [__name__]
+          regex: 'idrac_system_health|idrac_sensors_fan_health|idrac_sensors_fan_speed|idrac_sensors_temperature|fleet_hardware_collection_success|fleet_hardware_coverage_complete|fleet_hardware_collection_started_timestamp_seconds'

@@ -7,8 +7,18 @@ stage: alpha
 
 [Documentation overview](../../README.md) · [Architecture guide](../../architecture/README.md)
 
-Everything in this document is proposed. Nothing described here is implemented
-or verified. Metric names, labels, intervals, and timings are provisional.
+The architecture in this document is proposed, not deployed or qualified.
+Metric names, labels, intervals, and timings are provisional. The
+[2026-11-29 live validation](validation-2026-11-29.md) records working hardware
+reads and exporter coverage, reproduced gaps, and unverified integration.
+
+The implementation now includes a [pinned collector overlay](../../../third_party/idrac_exporter/README.md),
+a [consumer projection library](consumer-integration.md), a reserved
+[durable activation field](../../../internal/controller/telemetry-activation.md),
+and [disabled staging packaging](../../../config/hardware-telemetry/README.md).
+Synthetic tests cover these components; they are not an end-to-end consumer
+service. Qualified read-only credentials, verified handoff activation, a fenced
+authority adapter, and tenant query/export isolation remain deployment gates.
 
 - [Summary](#summary)
 - [Motivation](#motivation)
