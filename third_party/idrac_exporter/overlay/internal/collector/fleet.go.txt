@@ -263,7 +263,7 @@ func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metr
 	}
 	seen := map[string]bool{}
 	for _, temperature := range thermal.Temperatures {
-		if temperature.Status.State != StateEnabled || temperature.ReadingCelsius == nil || temperature.MemberId == "" {
+		if temperature.MemberId == "" {
 			complete = false
 			continue
 		}
@@ -272,10 +272,14 @@ func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metr
 			return nil, false, errFleetRead
 		}
 		seen[key] = true
+		if temperature.Status.State != StateEnabled || temperature.ReadingCelsius == nil {
+			complete = false
+			continue
+		}
 		collector.metrics.NewSensorsTemperature(metrics, *temperature.ReadingCelsius, temperature.MemberId, temperature.Name, temperature.PhysicalContext, "celsius")
 	}
 	for _, fan := range thermal.Fans {
-		if fan.Status.State != StateEnabled || fan.MemberId == "" {
+		if fan.MemberId == "" {
 			complete = false
 			continue
 		}
@@ -284,6 +288,10 @@ func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metr
 			return nil, false, errFleetRead
 		}
 		seen[key] = true
+		if fan.Status.State != StateEnabled {
+			complete = false
+			continue
+		}
 		if fleetHealthKnown(fan.Status.Health) {
 			collector.metrics.NewSensorsFanHealth(metrics, fan.MemberId, fan.GetName(), fan.Status.Health)
 		} else {

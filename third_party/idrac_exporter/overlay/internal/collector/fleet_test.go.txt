@@ -303,6 +303,29 @@ func TestFleetDuplicateSensorsFailClosed(t *testing.T) {
 	}
 }
 
+func TestFleetIncompleteDuplicateSensorsFailClosed(t *testing.T) {
+	for _, family := range []string{"Fans", "Temperatures"} {
+		for _, incomplete := range []string{`"Status":{"State":"Disabled"}`, `"Status":{"State":"Enabled"}`, `"Status":{"State":"Enabled"},"Reading":null,"ReadingCelsius":null`} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/reverse=%t", family, incomplete, reverse), func(t *testing.T) {
+					collector, _, responses := fleetFixture(t)
+					valid := `{"MemberId":"duplicate","Reading":20,"ReadingCelsius":20,"ReadingUnits":"RPM","Status":{"State":"Enabled","Health":"OK"}}`
+					invalid := `{"MemberId":"duplicate",` + incomplete + `}`
+					entries := valid + "," + invalid
+					if reverse {
+						entries = invalid + "," + valid
+					}
+					responses["/redfish/v1/Chassis/Self/Thermal"] = `{"` + family + `":[` + entries + `]}`
+					output := fleetGather(t, collector)
+					if strings.Contains(output, "idrac_") || strings.Contains(output, "started_timestamp") || !strings.Contains(output, "collection_success 0") {
+						t.Fatal(output)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestFleetIncompleteThermalArraysFailClosed(t *testing.T) {
 	for _, field := range []string{`"Fans@odata.nextLink":"/redfish/v1/next"`, `"Temperatures@odata.nextLink":"/redfish/v1/next"`, `"Fans@odata.count":2`, `"Temperatures@odata.count":2`} {
 		collector, _, responses := fleetFixture(t)
