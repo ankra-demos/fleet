@@ -5,32 +5,22 @@ See the [proposal](README.md) and [hardware validation](validation-2026-11-29.md
 
 ## Existing infrastructure inspected
 
-Read-only inspection on 2026-11-29 used infra revision
-`eb2f95cdf48aeb68c78ee8980f14791ba6bedabb` and telemetry-services-operator
-revision `db19726215f26710ece1fb2ce5440ef31def7805`. These observations are
-source configuration, not a deployment or successful query test.
+Source inspection establishes an existing federation and recording-rule pattern
+for other consumer services. It does not prove deployed hardware ingestion.
+The resource-metrics scraper selects explicitly opted-in scrape resources and
+writes to the tenant metrics store; Fleet must not broaden existing selectors.
 
-- Infra `apps/network-services-operator/control-plane/base/datum-cloud-metrics.yaml`
-  contains an existing `VMScrapeConfig` federation from
-  `vmselect-vmcluster-metrics.telemetry-system.svc.cluster.local:8481/select/0/prometheus/federate`.
-  It selects networking service families; it does not select hardware metrics.
-- Infra `apps/datum-cloud-telemetry-system/base/vmagent.yaml` selects scrape
-  resources labeled `telemetry.miloapis.com/resource-metrics-collector: "true"`
-  and writes to `vmsingle-datum-resource-metrics.datum-system.svc.cluster.local:8429/api/v1/write`.
-  Existing networking recording rules and federation establish an integration
-  pattern, not authorization for arbitrary project labels.
-- Telemetry-services-operator `internal/controller/vector_configuration.go`
-  parses each ExportPolicy selector and adds an equality filter on
-  `resourcemanager_datumapis_com_project_name` to **each** selector branch.
-  Vector scrapes the configured metrics endpoint using platform basic-auth
-  credentials, then remote-writes to the policy sink. Fleet must preserve this
-  project-label spelling for compatibility, but cannot obtain project authority
-  from a metric carrying that label.
-- Infra `apps/datum-cloud-telemetry-system/staging/gateway/security-policy.yaml`
-  and `http-route.yaml` expose `/metrics` with an operator email allowlist and
-  JWT authentication. This is **not** evidence of a project-scoped customer
-  query endpoint. Tenant query authentication and authorization must be traced
-  independently before release.
+The telemetry-services operator adds an equality filter on
+`resourcemanager_datumapis_com_project_name` to each ExportPolicy selector
+branch, then exports through the platform's authenticated metrics route. Fleet
+must preserve that label spelling for compatibility, but a label alone is never
+proof of project authority. Project-name filtering also requires lifetime-safe
+routing or additional UID enforcement before enabling hardware delivery.
+
+An operator-authenticated query route is not evidence of a project-scoped
+customer endpoint. Trace tenant query and export authorization independently.
+Keep actual endpoints, deployment revisions, resource names and credential
+references in restricted operational records.
 
 ## Implemented boundary
 
@@ -74,8 +64,12 @@ No incoming metric labels are copied, including project, serial, hostname,
 firmware, site, device address, sensor name, or exporter-injected labels.
 Output labels are exclusively the established project-name label plus
 `project_uid`, `project_authority`, `allocation_uid`, `machine_uid`,
-`namespace`, `machine`, and `component`. Machine names come from authoritative
-consumer records. Component is a bounded numeric identity assigned by the
+`namespace`, `machine`, and `component`. Before any runtime publisher is enabled,
+verify that `namespace` and `machine` identify tenant-visible consumer records,
+not provider-side inventory or internal namespaces. An adapter must not populate
+them from provider records; if tenant visibility cannot be established, do not
+publish. This remains an unverified integration gate, not a guarantee established
+by this library. Component is a bounded numeric identity assigned by the
 trusted collector adapter; the adapter must maintain a stable, collision-free
 mapping for each family/device and never truncate or guess a BMC identifier.
 Duplicate reading identities reject the whole batch instead of silently

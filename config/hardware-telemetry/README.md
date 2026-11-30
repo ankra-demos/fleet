@@ -14,55 +14,22 @@ kubectl kustomize config/hardware-telemetry/staging
 go test ./config/hardware-telemetry
 ```
 
-## Observed staging wiring (2026-11-29)
+## Integration prerequisites
 
-GET-only inspection of `us-central-1-staging-lab` found:
+The existing operator scraper can collect explicitly configured targets and
+remote-write to the shared operator metrics route. Preserve existing consumers,
+selectors, credentials and destinations. The separate resource-metrics route
+requires an explicit family allowlist and verified tenant authorization; an
+operator-authenticated endpoint does not establish a customer query path.
 
-- `telemetry-system/gke-remote-write` has `selectAllByDefault: true`; service,
-  pod, and static scrape selectors and namespace selectors are absent. No label
-  is needed for a new VMStaticScrape. Its default interval is 30s; this template
-  explicitly uses 60s with a 55s scrape timeout for the collector's 45s deadline.
-  Do not narrow its global selectors or replace its remote-write list: existing
-  consumers depend on them. `etcd-local` has `selectAllByDefault: false`.
-- The shared agent writes to
-  `http://vmsingle-edge-metrics.telemetry-system.svc.cluster.local:8429/api/v1/write`
-  and `https://telemetry-system.staging.env.datum.net/metrics/api/v1/write`.
-  The latter references `remote-write-basic-auth` keys `username` and `password`.
-  No Secret values were read for this investigation. Authentication is configured;
-  hardware ingestion has not been verified.
-- Flux `flux-system/monitoring-infrastructure` owns the agent via infra path
-  `infrastructure/monitoring/victoria-metrics/edge/staging`, source
-  `GitRepository/flux-system` (`datum-cloud/infra`, `main`). Its observed revision
-  was `440d3479a55483d424160a074027a52659d8f95a`.
-- Flux `fleet-bmc-gateway-milo` points at
-  `apps/fleet-system/bmc-gateway/staging`. That exact revision's kustomization
-  includes only `namespace.yaml`, `milo-client-cert.yaml`, and
-  `milo-kubeconfig.yaml`. The gateway Deployment's managed fields instead name
-  `kubectl-client-side-apply`, `kubectl-patch`, and `kube-controller-manager`.
-  This is **not** evidence that Flux owns the gateway Deployment or Service.
-- The gateway Service exposes TCP 10077, 10078, and 10079. Existing ingress permits
-  `fleet-site/fleet-site-worker`. The additive policy here permits only this
-  collector on those same ports and does not replace the existing policy or VPN.
-- Namespace Secret metadata lists three existing `bmc-srv*-rk01-dfw3` records,
-  the discovery Milo client certificate, and the VPN Secret. No dedicated
-  telemetry account Secret was identified. Metadata cannot establish BMC roles;
-  existing discovery credentials were previously observed as Administrator.
-- Discovery configuration identifies Milo project `datum-cloud`, Device namespace
-  `default`, and its mounted Milo kubeconfig. No Fleet/Metal CRDs appeared in the
-  cell. The cell's resources and discovery configuration are not authoritative
-  allocation or activation records.
-
-The local infra checkout was older (`eb2f95cdf48aeb68c78ee8980f14791ba6bedabb`).
-Do not confuse those source files with the live revision. Its operator ingest
-route rewrites `/metrics` to VMInsert `/insert/0/prometheus/` and uses Envoy basic
-authentication. Its separate resource-metrics collector selects
-`telemetry.miloapis.com/resource-metrics-collector: "true"` scrape resources and
-writes to the tenant/resource VMSingle. Existing federation selects networking
-families, not hardware. The staging resource query route uses JWT plus an
-operator email allowlist, not demonstrated project authorization. See
-[consumer integration](../../docs/enhancements/hardware-telemetry/consumer-integration.md)
-for the separately blocked tenant publisher, authoritative activation, label
-allowlist, authenticated query, export-policy, and isolation requirements.
+Resolve actual cluster, Secret, gateway, inventory and GitOps identifiers from
+restricted operational records at deployment time. The checked-in manifests are
+inert templates, not an inventory of the live environment. Verify their selectors,
+forward ports, DNS rules and ownership before enabling them. Do not silently adopt
+an independently managed gateway or assume a local checkout matches live state.
+No dedicated read-only account or authoritative tenant binding is established by
+these templates. See [consumer integration](../../docs/enhancements/hardware-telemetry/consumer-integration.md)
+for the remaining runtime and authorization gates.
 
 ## Required before enabling
 

@@ -1,7 +1,7 @@
 # Qualified Fleet hardware collector overlay
 
 This is an additive build overlay for upstream `idrac_exporter` v3.1.0,
-commit `db4e371ea81fcb05b745b45944561025429c6b4b`. It reuses the upstream
+pinned by [REVISION](REVISION). See [NOTICE](NOTICE) for attribution. It reuses the upstream
 Redfish resource models, metric descriptors, health mapping and metric emission
 methods. It does not vendor a second general-purpose Redfish exporter, modify
 upstream source files, or run the unrestricted upstream HTTP entrypoint.
@@ -82,9 +82,8 @@ credentials. This synthetic shape is not an approved live target:
 `read_only_qualified` MUST be true to start. It is an explicit attestation by
 the operator-owned renderer after a dedicated read-only account is qualified,
 not a BMC role check or account-operation authority. This program does not
-create accounts, change roles, write Fleet objects or authorize custody. Known
-staging credentials are Administrator; their existence does not satisfy this
-gate. Account provisioning remains blocked on a durable authorized operation.
+create accounts, change roles, write Fleet objects or authorize custody. Existing diagnostic credentials do not satisfy this gate. Account provisioning
+requires a durable authorized operation.
 
 `endpoint` is HTTPS origin only. Use either `ca_file` (PEM trust roots), system
 roots when omitted, or `spki_sha256` (64 hexadecimal characters, SHA-256 of the

@@ -4,11 +4,11 @@
 
 ## Outcome
 
-Live Redfish reads and local exporter scrapes succeeded against three MSI
-CX171-S4056 servers reached through the staging BMC gateway. This does **not**
+Live Redfish reads and local exporter scrapes succeeded against three test
+servers reached through a controlled management gateway. This does **not**
 qualify the complete proposed metric set or the tenant delivery path. Fans
 work; missing temperature and power values, incomplete PSU coverage, account
-privileges, and undeployed integration remain blockers.
+qualification, and undeployed integration remain blockers.
 
 ## Method and limits
 
@@ -18,17 +18,17 @@ privileges, and undeployed integration remain blockers.
   loopback-only Kubernetes port-forward. Verified each BMC against its existing
   SHA-256 public-key pin before sending credentials, including on each GET.
 - A temporary local GET-only proxy supplied live Redfish responses to the
-  exporter. The proxy held existing discovery credentials in memory; the
+  exporter. The proxy held diagnostic credentials in memory; the
   exporter received only synthetic local credentials. The proxy rejected paths
   outside Redfish and supported no hardware writes.
 - Enabled system, sensors, power, memory, storage, processors, and manager
   collection, with exporter concurrency one. Ran two independent exporter
   processes, each scraping every server once. No exporter was deployed to the
   cluster and no metrics were sent to either platform store by this test.
-- Existing discovery credentials have the Administrator role on all three
-  BMCs. This diagnostic does not validate a dedicated read-only telemetry
-  account, exporter session authentication, credential rotation, or production
-  exporter TLS configuration. No BMC account or setting was changed.
+- This diagnostic does not validate a dedicated read-only telemetry account,
+  exporter session authentication, credential rotation, or production exporter
+  TLS configuration. No BMC account or setting was changed. Operational account
+  details belong in restricted qualification records, not this document.
 - Event logs, network metrics, Dell-specific extras, PDU collection, fault
   injection, long-term freshness, and tenant isolation were not tested.
 - Raw payloads and secret-bearing configuration are not repository fixtures.
@@ -36,8 +36,9 @@ privileges, and undeployed integration remain blockers.
 
 ## Observed coverage
 
-All three servers returned Redfish 1.15.1, BMC firmware `1.46.20260616`, and
-BIOS `ES378AMS.241`. This is evidence for this combination only.
+These observations apply only to the tested hardware/firmware combination.
+Exact inventory and firmware identifiers are retained in restricted operational
+records; they are not a compatibility claim for other hardware.
 
 | Family | Live result | Qualification |
 | --- | --- | --- |
@@ -101,10 +102,10 @@ decide whether a firmware label belongs in the tenant contract.
 
 ## Existing telemetry integration
 
-The staging cell already runs `telemetry-system/gke-remote-write` VMAgent.
-Its live configuration selects scrape resources and writes to both the local
-edge metrics store and the existing authenticated staging platform endpoint.
-The latter uses the existing `remote-write-basic-auth` Secret reference.
+The inspected environment has an existing shared VMAgent route that selects
+scrape resources and writes to local and authenticated platform metrics stores.
+Deployment identifiers and credential references belong in restricted operational
+records.
 Inspection found zero queued bytes and zero dropped packets at that instant;
 historical retry/error counters were nonzero. This establishes a configured
 shared route, not successful ingestion of Fleet hardware metrics.

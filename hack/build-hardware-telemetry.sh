@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-revision=db4e371ea81fcb05b745b45944561025429c6b4b
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+revision=$(cat "$root/third_party/idrac_exporter/REVISION")
+printf '%s\n' "$revision" | grep -Eq '^[0-9a-f]{40}$' || exit 1
 output=${1:?usage: build-hardware-telemetry.sh /absolute/output/binary [upstream-checkout]}
 case "$output" in /*) ;; *) echo 'output path must be absolute' >&2; exit 1;; esac
 work=$(mktemp -d)

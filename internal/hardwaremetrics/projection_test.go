@@ -173,6 +173,26 @@ func TestConflictingCrossDeviceBindings(t *testing.T) {
 	}
 }
 
+func TestConflictingDeviceBindingsAcrossProjects(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		now, policy, authority, reading := fixture()
+		other := authority.Bindings[0]
+		other.CapacityUID = "capacity-2"
+		other.AllocationUID, other.HolderUID = "allocation-2", "allocation-2"
+		other.MachineUID = "machine-2"
+		other.Project = Project{AuthorityID: "milo-staging", Name: "tenant-b", UID: "project-b"}
+		if reverse {
+			authority.Bindings = append([]Binding{other}, authority.Bindings...)
+		} else {
+			authority.Bindings = append(authority.Bindings, other)
+		}
+		series, err := ProjectReadings(now, policy, authority, []Reading{reading})
+		if err != nil || len(series) != 0 {
+			t.Fatalf("conflicting device ownership (reverse=%t): %v %v", reverse, series, err)
+		}
+	}
+}
+
 func TestConflictingCapacityBindings(t *testing.T) {
 	for _, scope := range []string{"same-project", "cross-project"} {
 		t.Run(scope, func(t *testing.T) {
