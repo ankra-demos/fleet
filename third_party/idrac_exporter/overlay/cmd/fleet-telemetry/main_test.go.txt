@@ -1,0 +1,63 @@
+package main
+
+import (
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mrlhansen/idrac_exporter/internal/collector"
+)
+
+func TestConfigurationRejectedWithoutLeakingSecrets(t *testing.T) {
+	for _, body := range []string{`{"password":"synthetic-secret"}`, `{"targets":{}}`, `{"targets":`, `{} {}`} {
+		file := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSettings(file); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
+			t.Fatal("unsafe configuration error", err)
+		}
+	}
+}
+
+func TestConfigurationPermissions(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(file, []byte(`{"targets":{"asset-a":{"endpoint":"https://example.invalid"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSettings(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSettings(file); err == nil {
+		t.Fatal("world-readable secret accepted")
+	}
+}
+
+func TestOnlyConfiguredTargetsAndGET(t *testing.T) {
+	settings := settings{Targets: map[string]collector.FleetTarget{"asset-a": {Endpoint: "https://example.invalid", Username: "reader", Password: "synthetic-secret", ReadOnlyQualified: true, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self"}}}
+	mux, err := handler(settings, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GET", "/healthz", 200}, {"GET", "/metrics", 404}, {"GET", "/scrape", 400}, {"GET", "/scrape?target=https://attacker.invalid", 404}, {"GET", "/scrape?target=asset-a&group=default", 400}, {"GET", "/scrape?target=asset-a&target=other", 400}, {"POST", "/scrape?target=asset-a", 405}, {"POST", "/healthz", 405},
+	} {
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(test.method, test.path, nil))
+		if response.Code != test.status {
+			t.Errorf("%s: got %d want %d", test.path, response.Code, test.status)
+		}
+		if strings.Contains(response.Body.String(), "synthetic-secret") {
+			t.Fatal("credential leak")
+		}
+	}
+}

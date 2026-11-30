@@ -1,0 +1,8 @@
+This build incorporates idrac_exporter by Martin Hansen.
+Source: https://github.com/mrlhansen/idrac_exporter
+License: MIT
+The exact upstream revision is recorded in REVISION alongside this notice.
+The upstream copyright notice and complete license are retained in the
+container at /usr/share/licenses/idrac_exporter/LICENSE.
+Fleet's additive overlay and entrypoint are local modifications, not an
+upstream release or endorsement.

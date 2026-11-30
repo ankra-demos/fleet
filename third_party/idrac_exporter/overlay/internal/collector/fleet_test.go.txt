@@ -1,0 +1,338 @@
+package collector
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mrlhansen/idrac_exporter/internal/config"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/expfmt"
+)
+
+func TestMain(main *testing.M) {
+	config.Config = config.NewConfig()
+	config.Config.MetricsPrefix = "idrac"
+	main.Run()
+}
+
+func fleetFixture(t *testing.T) (*FleetCollector, *httptest.Server, map[string]string) {
+	t.Helper()
+	responses := map[string]string{
+		"/redfish/v1/":                     `{"Systems":{"@odata.id":"/redfish/v1/Systems"},"Chassis":{"@odata.id":"/redfish/v1/Chassis"}}`,
+		"/redfish/v1/Systems":              `{"Members":[{"@odata.id":"/redfish/v1/Systems/Self"}],"Members@odata.count":1}`,
+		"/redfish/v1/Chassis":              `{"Members":[{"@odata.id":"/redfish/v1/Chassis/Self"}],"Members@odata.count":1}`,
+		"/redfish/v1/Systems/Self":         `{"Status":{"Health":"OK"},"SerialNumber":"secret-serial","HostName":"private-host"}`,
+		"/redfish/v1/Chassis/Self":         `{"Thermal":{"@odata.id":"/redfish/v1/Chassis/Self/Thermal"}}`,
+		"/redfish/v1/Chassis/Self/Thermal": `{"Fans":[{"MemberId":"fan-1","Name":"Fan","Reading":0,"CurrentReading":999,"ReadingUnits":"RPM","Status":{"State":"Enabled","Health":"Critical"}}],"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":-5,"Status":{"State":"Enabled"}}]}`,
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			t.Errorf("method %s", request.Method)
+			writer.WriteHeader(405)
+			return
+		}
+		username, password, ok := request.BasicAuth()
+		if !ok || username != "reader" || password != "synthetic-secret" {
+			t.Error("missing synthetic authentication")
+		}
+		body, found := responses[request.URL.RequestURI()]
+		if !found {
+			writer.WriteHeader(404)
+			return
+		}
+		fmt.Fprint(writer, body)
+	}))
+	t.Cleanup(server.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	collector, err := NewFleetCollector(FleetTarget{Endpoint: server.URL, Username: "reader", Password: "synthetic-secret", ReadOnlyQualified: true, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self"}, pool, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(collector.client.CloseIdleConnections)
+	return collector, server, responses
+}
+
+func fleetGather(t *testing.T, collector *FleetCollector) string {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(collector)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, family := range families {
+		if _, err := expfmt.MetricFamilyToText(&output, family); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return output.String()
+}
+
+func TestFleetQualifiedSubset(t *testing.T) {
+	collector, _, _ := fleetFixture(t)
+	output := fleetGather(t, collector)
+	for _, wanted := range []string{`idrac_system_health{status="OK"} 0`, `idrac_sensors_fan_speed{id="fan-1",name="Fan",units="rpm"} 0`, `idrac_sensors_fan_health{id="fan-1",name="Fan",status="Critical"} 2`, `idrac_sensors_temperature{context="",id="temp-1",name="Inlet",units="celsius"} -5`, "fleet_hardware_coverage_complete 1", "fleet_hardware_collection_success 1", "fleet_hardware_collection_started_timestamp_seconds"} {
+		if !strings.Contains(output, wanted) {
+			t.Errorf("missing %s in %s", wanted, output)
+		}
+	}
+	for _, forbidden := range []string{"power", "serial", "private-host", "synthetic-secret", "reader", "firmware"} {
+		if strings.Contains(output, forbidden) {
+			t.Errorf("unexpected %s", forbidden)
+		}
+	}
+}
+
+func TestFleetMissingNullAndUnknown(t *testing.T) {
+	for _, reading := range []string{"", `,"ReadingCelsius":null`} {
+		t.Run(reading, func(t *testing.T) {
+			collector, _, responses := fleetFixture(t)
+			responses["/redfish/v1/Systems/Self"] = `{"Status":{"Health":"SomethingNew"}}`
+			responses["/redfish/v1/Chassis/Self/Thermal"] = `{"Fans":[{"MemberId":"fan-1","Name":"Fan","Reading":null,"Status":{"State":"Enabled"}}],"Temperatures":[{"MemberId":"temp-1","Status":{"State":"Enabled"}` + reading + `}]}`
+			output := fleetGather(t, collector)
+			if strings.Contains(output, "idrac_") || !strings.Contains(output, "fleet_hardware_coverage_complete 0") || !strings.Contains(output, "fleet_hardware_collection_success 1") {
+				t.Fatal(output)
+			}
+		})
+	}
+}
+
+func TestFleetFailedSectionDropsPreviousSamples(t *testing.T) {
+	collector, _, responses := fleetFixture(t)
+	fleetGather(t, collector)
+	delete(responses, "/redfish/v1/Chassis/Self/Thermal")
+	output := fleetGather(t, collector)
+	if strings.Contains(output, "idrac_") || strings.Contains(output, "started_timestamp") || !strings.Contains(output, "collection_success 0") {
+		t.Fatal(output)
+	}
+}
+
+func TestFleetPaginationAndIdentitySelection(t *testing.T) {
+	collector, server, responses := fleetFixture(t)
+	responses["/redfish/v1/Systems"] = `{"Members":[],"Members@odata.count":1,"Members@odata.nextLink":"Systems?page=2"}`
+	responses["/redfish/v1/Systems?page=2"] = `{"Members":[{"@odata.id":"` + server.URL + `/redfish/v1/Systems/Self"}],"Members@odata.count":1}`
+	if output := fleetGather(t, collector); !strings.Contains(output, "coverage_complete 1") {
+		t.Fatal(output)
+	}
+	collector.target.SystemPath = "/redfish/v1/Systems/other"
+	if output := fleetGather(t, collector); strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+		t.Fatal(output)
+	}
+}
+
+func TestFleetRejectsIncompletePagination(t *testing.T) {
+	for _, body := range []string{
+		`{"Members":[],"Members@odata.count":1}`,
+		`{"Members":[],"Members@odata.nextLink":"/redfish/v1/Systems"}`,
+		`{"Members":[{"@odata.id":"/redfish/v1/Systems/Self"},{"@odata.id":"/redfish/v1/Systems/Self"}]}`,
+		`{"Members":null}`,
+		`{"Members":[],"Members@odata.nextLink":"https://elsewhere.invalid/redfish/v1/Systems"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			collector, _, responses := fleetFixture(t)
+			responses["/redfish/v1/Systems"] = body
+			if output := fleetGather(t, collector); strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+				t.Fatal(output)
+			}
+		})
+	}
+}
+
+func TestFleetRejectsUnsafeLinks(t *testing.T) {
+	collector, _, _ := fleetFixture(t)
+	for _, link := range []string{"", "https://elsewhere.invalid/redfish/v1", "//elsewhere.invalid/redfish/v1", "http://example.invalid/redfish/v1", "/redfish/v10", "/redfish/v1/../../secret", "/redfish/v1/%2e%2e/secret", "/redfish/v1/%2fsecret", "/redfish/v1#fragment", "/redfish/v1/\\secret", "https://user:pass@localhost/redfish/v1"} {
+		if _, err := collector.resolve(collector.base, link); err == nil {
+			t.Errorf("accepted %s", link)
+		}
+	}
+}
+
+func TestFleetTrustAndPinBeforeCredentials(t *testing.T) {
+	collector, server, _ := fleetFixture(t)
+	digest := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	for _, mode := range []string{"pin", "bad-pin", "untrusted"} {
+		t.Run(mode, func(t *testing.T) {
+			target := collector.target
+			if mode == "pin" {
+				target.SPKISHA256 = hex.EncodeToString(digest[:])
+			}
+			if mode == "bad-pin" {
+				target.SPKISHA256 = strings.Repeat("0", 64)
+			}
+			secured, err := NewFleetCollector(target, nil, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer secured.client.CloseIdleConnections()
+			output := fleetGather(t, secured)
+			if mode == "pin" && !strings.Contains(output, "coverage_complete 1") {
+				t.Fatal(output)
+			}
+			if mode != "pin" && (strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0")) {
+				t.Fatal(output)
+			}
+		})
+	}
+}
+
+func TestFleetNoRedirectAndAuthRetry(t *testing.T) {
+	for _, status := range []int{301, 302, 307, 401, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var calls atomic.Int64
+			server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				calls.Add(1)
+				writer.Header().Set("Location", "/redfish/v1/other")
+				writer.WriteHeader(status)
+			}))
+			defer server.Close()
+			pool := x509.NewCertPool()
+			pool.AddCert(server.Certificate())
+			collector, err := NewFleetCollector(FleetTarget{Endpoint: server.URL, Username: "reader", Password: "synthetic", ReadOnlyQualified: true, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self"}, pool, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer collector.client.CloseIdleConnections()
+			fleetGather(t, collector)
+			if calls.Load() != 1 {
+				t.Fatal("redirect followed")
+			}
+			fleetGather(t, collector)
+			if (status == 401 || status == 403) && calls.Load() != 1 {
+				t.Fatal("authentication retried")
+			}
+		})
+	}
+}
+
+func TestFleetBounds(t *testing.T) {
+	collector, _, responses := fleetFixture(t)
+	responses["/redfish/v1/"] = strings.Repeat(" ", fleetMaxBody+1)
+	if output := fleetGather(t, collector); !strings.Contains(output, "collection_success 0") {
+		t.Fatal(output)
+	}
+	read := fleetRead{collector: collector, ctx: context.Background(), requests: fleetMaxRequests}
+	if _, err := read.get(collector.base, "/redfish/v1/", new(any)); err == nil {
+		t.Fatal("request budget exceeded")
+	}
+	responses["/redfish/v1/Systems"] = `{"Members":[],"Members@odata.nextLink":"Systems?page=1"}`
+	for index := 1; index <= 16; index++ {
+		responses[fmt.Sprintf("/redfish/v1/Systems?page=%d", index)] = fmt.Sprintf(`{"Members":[],"Members@odata.nextLink":"Systems?page=%d"}`, index+1)
+	}
+	read.requests = 0
+	if _, err := read.members(collector.base, "/redfish/v1/Systems"); err == nil || read.requests != 16 {
+		t.Fatal("pagination unbounded", read.requests, err)
+	}
+}
+
+func TestFleetConcurrentScrapesDoNotShareCachedData(t *testing.T) {
+	collector, _, _ := fleetFixture(t)
+	collector.gate <- struct{}{}
+	var group sync.WaitGroup
+	for index := 0; index < 8; index++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			output := fleetGather(t, collector)
+			if strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+				t.Error(output)
+			}
+		}()
+	}
+	group.Wait()
+	<-collector.gate
+	if output := fleetGather(t, collector); !strings.Contains(output, "coverage_complete 1") {
+		t.Fatal(output)
+	}
+}
+
+func TestFleetUnqualifiedAndInvalidTargets(t *testing.T) {
+	collector, _, _ := fleetFixture(t)
+	for _, mutate := range []func(*FleetTarget){
+		func(target *FleetTarget) { target.ReadOnlyQualified = false },
+		func(target *FleetTarget) { target.Endpoint = "http://example.invalid" },
+		func(target *FleetTarget) { target.Endpoint = "https://user:secret@example.invalid" },
+		func(target *FleetTarget) { target.SPKISHA256 = "invalid" },
+		func(target *FleetTarget) { target.SystemPath = "/outside" },
+	} {
+		target := collector.target
+		mutate(&target)
+		if _, err := NewFleetCollector(target, nil, time.Second); err == nil {
+			t.Fatal("invalid target accepted")
+		}
+	}
+}
+
+func TestFleetDeadlineCancelsRequest(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		<-request.Context().Done()
+	}))
+	defer server.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	collector, err := NewFleetCollector(FleetTarget{Endpoint: server.URL, Username: "reader", Password: "synthetic", ReadOnlyQualified: true, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self"}, pool, 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.client.CloseIdleConnections()
+	started := time.Now()
+	output := fleetGather(t, collector)
+	if time.Since(started) > time.Second || calls.Load() != 1 || strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+		t.Fatal("deadline failed", output)
+	}
+}
+
+func TestFleetDuplicateSensorsFailClosed(t *testing.T) {
+	collector, _, responses := fleetFixture(t)
+	responses["/redfish/v1/Chassis/Self/Thermal"] = `{"Fans":[],"Temperatures":[{"MemberId":"duplicate","ReadingCelsius":1,"Status":{"State":"Enabled"}},{"MemberId":"duplicate","ReadingCelsius":2,"Status":{"State":"Enabled"}}]}`
+	if output := fleetGather(t, collector); strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+		t.Fatal(output)
+	}
+}
+
+func TestFleetIncompleteDuplicateSensorsFailClosed(t *testing.T) {
+	for _, family := range []string{"Fans", "Temperatures"} {
+		for _, incomplete := range []string{`"Status":{"State":"Disabled"}`, `"Status":{"State":"Enabled"}`, `"Status":{"State":"Enabled"},"Reading":null,"ReadingCelsius":null`} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/reverse=%t", family, incomplete, reverse), func(t *testing.T) {
+					collector, _, responses := fleetFixture(t)
+					valid := `{"MemberId":"duplicate","Reading":20,"ReadingCelsius":20,"ReadingUnits":"RPM","Status":{"State":"Enabled","Health":"OK"}}`
+					invalid := `{"MemberId":"duplicate",` + incomplete + `}`
+					entries := valid + "," + invalid
+					if reverse {
+						entries = invalid + "," + valid
+					}
+					responses["/redfish/v1/Chassis/Self/Thermal"] = `{"` + family + `":[` + entries + `]}`
+					output := fleetGather(t, collector)
+					if strings.Contains(output, "idrac_") || strings.Contains(output, "started_timestamp") || !strings.Contains(output, "collection_success 0") {
+						t.Fatal(output)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestFleetIncompleteThermalArraysFailClosed(t *testing.T) {
+	for _, field := range []string{`"Fans@odata.nextLink":"/redfish/v1/next"`, `"Temperatures@odata.nextLink":"/redfish/v1/next"`, `"Fans@odata.count":2`, `"Temperatures@odata.count":2`} {
+		collector, _, responses := fleetFixture(t)
+		body := responses["/redfish/v1/Chassis/Self/Thermal"]
+		responses["/redfish/v1/Chassis/Self/Thermal"] = "{" + field + "," + body[1:]
+		if output := fleetGather(t, collector); strings.Contains(output, "idrac_") || !strings.Contains(output, "collection_success 0") {
+			t.Fatal(output)
+		}
+	}
+}

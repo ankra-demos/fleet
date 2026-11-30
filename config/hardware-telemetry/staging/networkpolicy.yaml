@@ -1,0 +1,67 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fleet-hardware-telemetry
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fleet-hardware-telemetry
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: telemetry-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmagent
+              app.kubernetes.io/instance: gke-remote-write
+      ports:
+        - protocol: TCP
+          port: 9348
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fleet-bmc-gateway
+      ports:
+        - protocol: TCP
+          port: 10077
+        - protocol: TCP
+          port: 10078
+        - protocol: TCP
+          port: 10079
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fleet-bmc-gateway-hardware-telemetry
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fleet-bmc-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fleet-hardware-telemetry
+      ports:
+        - protocol: TCP
+          port: 10077
+        - protocol: TCP
+          port: 10078
+        - protocol: TCP
+          port: 10079

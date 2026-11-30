@@ -1,0 +1,7 @@
+*
+!third_party/
+!third_party/idrac_exporter/
+!third_party/idrac_exporter/REVISION
+!third_party/idrac_exporter/NOTICE
+!third_party/idrac_exporter/overlay/
+!third_party/idrac_exporter/overlay/**

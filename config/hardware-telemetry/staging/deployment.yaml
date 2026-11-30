@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-hardware-telemetry
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fleet-hardware-telemetry
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fleet-hardware-telemetry
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: invalid.example/fleet-hardware-telemetry:UNSET
+          args:
+            - --config=/run/telemetry/config.json
+            - --listen=0.0.0.0:9348
+            - --timeout=45s
+          ports:
+            - name: metrics
+              containerPort: 9348
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: telemetry-config
+              mountPath: /run/telemetry
+              readOnly: true
+      volumes:
+        - name: telemetry-config
+          secret:
+            secretName: fleet-hardware-telemetry-config
+            defaultMode: 0440
+            items:
+              - key: config.json
+                path: config.json

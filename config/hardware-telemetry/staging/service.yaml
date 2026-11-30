@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleet-hardware-telemetry
+spec:
+  selector:
+    app.kubernetes.io/name: fleet-hardware-telemetry
+  ports:
+    - name: metrics
+      port: 9348
+      targetPort: metrics
