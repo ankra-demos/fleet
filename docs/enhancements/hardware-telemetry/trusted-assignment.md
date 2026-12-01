@@ -21,6 +21,13 @@ single qualified endpoint with the assignment revision. It does not create fake
 authority snapshots. The previous qualified bundle compiler is removed; the
 historical raw compiler and standalone publisher library remain separate.
 
+Temperature context remains the exact raw Redfish `PhysicalContext` in the
+assignment and source validation. The pinned upstream `NewSensorsTemperature`
+emitter lowercases only that label (for example, `CPU` becomes `cpu` and
+`SystemBoard` becomes `systemboard`). The compiler matches that emitted lowercase
+representation without changing the assignment or its revision, relaxing raw
+tuple validation, or changing fan matching. Names, IDs, and units remain exact.
+
 The exporter retains [mTLS caller authentication](qualified-https.md), verified
 BMC TLS, exact physical and sensor identity checks, bounded GET-only collection,
 missingness/nonfinite handling, cancellation, and the shared nonblocking target

@@ -107,6 +107,9 @@ func render(exporterURL, targetID, revision, project, projectUID, authority, dev
 	})
 	rules := []relabelRule{{Action: "labeldrop", Regex: "component"}}
 	for _, sensor := range sensors {
+		if sensor.Family == projection.TemperatureFamily {
+			sensor.Context = strings.ToLower(sensor.Context)
+		}
 		parts := []string{sensor.Family, sensor.ID, sensor.Name, sensor.Units, sensor.Context}
 		for index := range parts {
 			parts[index] = regexp.QuoteMeta(parts[index])
