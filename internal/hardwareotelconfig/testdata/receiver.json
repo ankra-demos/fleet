@@ -36,7 +36,7 @@
                   "context"
                 ],
                 "separator": ";",
-                "regex": "idrac_sensors_temperature;temp-1;Inlet;celsius;Intake",
+                "regex": "idrac_sensors_temperature;temp-1;Inlet;celsius;intake",
                 "target_label": "component",
                 "replacement": "7",
                 "action": "replace"

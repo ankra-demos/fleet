@@ -135,6 +135,9 @@ func TestQualifiedLabelsOnly(t *testing.T) {
 	}
 	_, rules := decodeJob(t, content)
 	for _, sensor := range target.Sensors {
+		if sensor.Family == projection.TemperatureFamily {
+			sensor.Context = strings.ToLower(sensor.Context)
+		}
 		incoming := map[string]string{"__name__": sensor.Family, "id": sensor.ID, "name": sensor.Name, "units": sensor.Units, "context": sensor.Context,
 			"component": "4095", "device": "forged", "device_uid": "forged", "project_uid": "forged", "project_authority": "forged",
 			projection.ProjectLabel: "forged", "visibility": "forged", "job": "transport", "instance": "private-address", "serial": "private"}

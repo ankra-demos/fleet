@@ -96,6 +96,38 @@ func TestFleetQualifiedTimestampsAndIsolation(t *testing.T) {
 	}
 }
 
+func TestFleetQualifiedTemperatureContext(t *testing.T) {
+	for _, rawContext := range []string{"CPU", "SystemBoard", "Intake", "cpu", "", " CPU ", "CPU.(Socket)+"} {
+		t.Run(rawContext, func(t *testing.T) {
+			fixture := newQualifiedFixture(t)
+			fixture.assignment.Sensors[1].Context = rawContext
+			fixture.responses[fixture.assignment.ThermalPath] = fmt.Sprintf(`{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","PhysicalContext":%q,"ReadingCelsius":42,"Status":{"State":"Enabled"}}]}`, rawContext)
+			metrics, err := fixture.collect(context.Background())
+			if err != nil || len(metrics) != 1 {
+				t.Fatalf("collect: %d %v", len(metrics), err)
+			}
+			value := &dto.Metric{}
+			if err := metrics[0].Write(value); err != nil {
+				t.Fatal(err)
+			}
+			labels := map[string]string{}
+			for _, label := range value.Label {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if len(labels) != 4 || labels["context"] != strings.ToLower(rawContext) || labels["id"] != "temp-1" || labels["name"] != "Inlet" || labels["units"] != "celsius" || value.GetGauge().GetValue() != 42 || value.TimestampMs == nil {
+				t.Fatalf("unexpected upstream emission: %v", value)
+			}
+			fixture.assignment.Sensors[1].Context = rawContext + "changed"
+			if rawContext != strings.ToLower(rawContext) {
+				fixture.assignment.Sensors[1].Context = strings.ToLower(rawContext)
+			}
+			if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+				t.Fatal("raw context mismatch accepted")
+			}
+		})
+	}
+}
+
 func TestFleetQualifiedLateFailuresNoMetrics(t *testing.T) {
 	for _, scenario := range []string{"uuid change", "initial uuid", "unexpected sensor", "tuple change", "duplicate", "thermal path", "association", "multi system"} {
 		t.Run(scenario, func(t *testing.T) {
