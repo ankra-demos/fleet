@@ -11,7 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-func (collector *FleetCollector) CollectQualified(ctx context.Context, bundle qualification.Bundle, reader *qualification.AuthorityReader, guard *qualification.Guard, maxAge time.Duration) ([]prometheus.Metric, error) {
+func (collector *FleetCollector) CollectQualified(ctx context.Context, assignment qualification.Assignment, guard *qualification.Guard, maxAge time.Duration) ([]prometheus.Metric, error) {
 	select {
 	case collector.gate <- struct{}{}:
 		defer func() { <-collector.gate }()
@@ -23,92 +23,54 @@ func (collector *FleetCollector) CollectQualified(ctx context.Context, bundle qu
 	collector.mu.Lock()
 	blocked := collector.authBlocked
 	collector.mu.Unlock()
-	if blocked || reader.Authority() != bundle.ProjectAuthority || guard.Check() != nil || maxAge <= 0 || maxAge > 10*time.Minute {
+	if blocked || guard.Check() != nil || maxAge <= 0 || maxAge > 10*time.Minute {
 		return nil, errFleetRead
 	}
-	if bundle.Validate(time.Now()) != nil {
+	if assignment.Validate() != nil {
 		guard.Invalidate()
 		return nil, errFleetRead
 	}
-	if bundle.Endpoint != collector.target.Endpoint || bundle.SystemPath != collector.target.SystemPath || bundle.ChassisPath != collector.target.ChassisPath {
+	if assignment.Endpoint != collector.target.Endpoint || assignment.SystemPath != collector.target.SystemPath || assignment.ChassisPath != collector.target.ChassisPath {
 		return nil, errFleetRead
 	}
-	beforeProject, err := reader.Project(ctx, bundle.Project, bundle.ProjectUID)
-	if err != nil {
-		return nil, errFleetRead
-	}
-	beforeDevice, err := reader.Device(ctx, bundle.Project, bundle.Namespace, bundle.Device, bundle.DeviceUID)
-	if err != nil || !fleetInventoryMatches(bundle, beforeProject, beforeDevice) {
-		return nil, errFleetRead
-	}
-	started := time.Now()
 	batch, err := collector.observe(ctx)
-	if err != nil || batch.systems != 1 || !fleetUUIDMatches(batch.system.UUID, bundle.SystemUUID) {
+	if err != nil || batch.systems != 1 || !fleetUUIDMatches(batch.system.UUID, assignment.SystemUUID) {
 		return nil, errFleetRead
 	}
-	if !collector.associationsMatch(bundle, batch) {
+	if !collector.associationsMatch(assignment, batch) {
 		return nil, errFleetRead
 	}
-	thermalURL, err := collector.resolve(collector.base, bundle.ThermalPath)
+	thermalURL, err := collector.resolve(collector.base, assignment.ThermalPath)
 	if err != nil || thermalURL.String() != batch.thermalURL {
 		return nil, errFleetRead
 	}
-	observations, err := collector.qualifiedObservations(bundle, batch)
+	observations, err := collector.qualifiedObservations(assignment, batch)
 	if err != nil {
 		return nil, errFleetRead
 	}
 	var afterSystem fleetSystem
 	read := fleetRead{collector: collector, ctx: ctx, requests: batch.requests}
-	if _, err = read.get(collector.base, collector.target.SystemPath, &afterSystem); err != nil || !fleetUUIDMatches(afterSystem.UUID, bundle.SystemUUID) {
-		return nil, errFleetRead
-	}
-	afterProject, err := reader.Project(ctx, bundle.Project, bundle.ProjectUID)
-	if err != nil {
-		return nil, errFleetRead
-	}
-	afterDevice, err := reader.Device(ctx, bundle.Project, bundle.Namespace, bundle.Device, bundle.DeviceUID)
-	if err != nil || !fleetInventoryMatches(bundle, afterProject, afterDevice) {
+	if _, err = read.get(collector.base, collector.target.SystemPath, &afterSystem); err != nil || !fleetUUIDMatches(afterSystem.UUID, assignment.SystemUUID) {
 		return nil, errFleetRead
 	}
 	if guard.Check() != nil || ctx.Err() != nil {
 		return nil, errFleetRead
 	}
 	now := time.Now()
-	if bundle.Validate(now) != nil {
-		guard.Invalidate()
-		return nil, errFleetRead
-	}
-	revision := bundle.Revision()
-	binding := qualification.Binding{
-		Project: qualification.Project{AuthorityID: bundle.ProjectAuthority, Name: bundle.Project, UID: bundle.ProjectUID, Evidence: qualification.Evidence{Revision: afterProject.Metadata.ResourceVersion, ObservedAt: afterProject.ObservedAt}},
-		Device:  qualification.Device{Name: bundle.Device, UID: bundle.DeviceUID, OwnershipID: revision, OwnedSince: started, Evidence: qualification.Evidence{Revision: afterDevice.Metadata.ResourceVersion, ObservedAt: afterDevice.ObservedAt}},
-		Mapping: qualification.Mapping{DeviceUID: bundle.DeviceUID, PhysicalID: bundle.PhysicalID, TargetID: bundle.Target, ValidSince: bundle.QualifiedAt, Evidence: qualification.Evidence{Revision: revision, ObservedAt: now}},
-	}
-	for _, sensor := range bundle.Sensors {
-		binding.Mapping.Sensors = append(binding.Mapping.Sensors, qualification.Sensor{Family: sensor.Family, Component: sensor.Component})
-	}
-	readings := make([]qualification.Reading, 0, len(observations))
+	metrics := make([]prometheus.Metric, 0, len(observations))
 	for _, observation := range observations {
-		readings = append(readings, qualification.Reading{DeviceUID: bundle.DeviceUID, OwnershipID: revision, MappingRevision: revision, ProjectUID: bundle.ProjectUID, ProjectAuthority: bundle.ProjectAuthority, Sensor: qualification.Sensor{Family: observation.sensor.Family, Component: observation.sensor.Component}, Value: observation.value, ObservedAt: observation.observedAt})
-	}
-	accepted, err := qualification.ValidateReadings(now, qualification.Policy{MaxAuthorityAge: collector.timeout + time.Second, MaxSampleAge: maxAge}, qualification.Snapshot{Complete: true, Evidence: qualification.Evidence{Revision: revision, ObservedAt: now}, Bindings: []qualification.Binding{binding}}, readings)
-	if err != nil {
-		return nil, errFleetRead
-	}
-	metrics := make([]prometheus.Metric, 0, len(accepted))
-	for _, reading := range accepted {
-		for _, observation := range observations {
-			if observation.sensor.Family != reading.Reading.Sensor.Family || observation.sensor.Component != reading.Reading.Sensor.Component {
-				continue
-			}
-			output := make(chan prometheus.Metric, 1)
-			if observation.sensor.Family == qualification.FanFamily {
-				collector.metrics.NewSensorsFanSpeed(output, *observation.value, observation.sensor.ID, observation.sensor.Name, observation.sensor.Units)
-			} else {
-				collector.metrics.NewSensorsTemperature(output, *observation.value, observation.sensor.ID, observation.sensor.Name, observation.sensor.Context, observation.sensor.Units)
-			}
-			metrics = append(metrics, prometheus.NewMetricWithTimestamp(observation.observedAt, <-output))
+		// Validate the serialized source observation time, never a synthesized
+		// ownership timestamp or the final identity-read time.
+		if observation.observedAt.IsZero() || observation.observedAt.After(now) || now.Sub(observation.observedAt) >= maxAge {
+			continue
 		}
+		output := make(chan prometheus.Metric, 1)
+		if observation.sensor.Family == qualification.FanFamily {
+			collector.metrics.NewSensorsFanSpeed(output, *observation.value, observation.sensor.ID, observation.sensor.Name, observation.sensor.Units)
+		} else {
+			collector.metrics.NewSensorsTemperature(output, *observation.value, observation.sensor.ID, observation.sensor.Name, observation.sensor.Context, observation.sensor.Units)
+		}
+		metrics = append(metrics, prometheus.NewMetricWithTimestamp(observation.observedAt, <-output))
 	}
 	if ctx.Err() != nil || guard.Check() != nil {
 		return nil, errFleetRead
@@ -116,7 +78,7 @@ func (collector *FleetCollector) CollectQualified(ctx context.Context, bundle qu
 	return metrics, nil
 }
 
-func (collector *FleetCollector) associationsMatch(bundle qualification.Bundle, batch fleetBatch) bool {
+func (collector *FleetCollector) associationsMatch(assignment qualification.Assignment, batch fleetBatch) bool {
 	type reference struct {
 		OdataID string `json:"@odata.id"`
 	}
@@ -132,8 +94,8 @@ func (collector *FleetCollector) associationsMatch(bundle qualification.Bundle, 
 	if len(batch.chassis.Links) > 0 && json.Unmarshal(batch.chassis.Links, &chassisLinks) != nil {
 		return false
 	}
-	systemURL, _ := collector.resolve(collector.base, bundle.SystemPath)
-	chassisURL, _ := collector.resolve(collector.base, bundle.ChassisPath)
+	systemURL, _ := collector.resolve(collector.base, assignment.SystemPath)
+	chassisURL, _ := collector.resolve(collector.base, assignment.ChassisPath)
 	if len(systemLinks.Chassis) > 1 || len(chassisLinks.ComputerSystems) > 1 {
 		return false
 	}
@@ -161,19 +123,15 @@ func fleetUUIDMatches(observed json.RawMessage, expected string) bool {
 	return qualification.ValidUUID(normalized) && normalized == expected
 }
 
-func fleetInventoryMatches(bundle qualification.Bundle, project, device qualification.Object) bool {
-	return project.Metadata.ResourceVersion == bundle.ProjectRevision && device.Metadata.ResourceVersion == bundle.DeviceRevision && device.Spec.Identity.SystemUUID == bundle.SystemUUID
-}
-
 type fleetObservation struct {
 	sensor     qualification.SensorMapping
 	value      *float64
 	observedAt time.Time
 }
 
-func (collector *FleetCollector) qualifiedObservations(bundle qualification.Bundle, batch fleetBatch) ([]fleetObservation, error) {
+func (collector *FleetCollector) qualifiedObservations(assignment qualification.Assignment, batch fleetBatch) ([]fleetObservation, error) {
 	mappings := map[string]qualification.SensorMapping{}
-	for _, sensor := range bundle.Sensors {
+	for _, sensor := range assignment.Sensors {
 		mappings[sensor.Family+"\x00"+sensor.ID] = sensor
 	}
 	seen := map[string]bool{}

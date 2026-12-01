@@ -3,12 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/mrlhansen/idrac_exporter/internal/collector"
@@ -18,51 +18,47 @@ import (
 )
 
 type qualifiedSettings struct {
-	BundleFile          string `json:"bundle_file"`
-	APIEndpoint         string `json:"api_endpoint"`
-	APICAFile           string `json:"api_ca_file"`
-	APICertificateFile  string `json:"api_certificate_file,omitempty"`
-	APIKeyFile          string `json:"api_key_file,omitempty"`
-	APITokenFile        string `json:"api_token_file,omitempty"`
+	AssignmentFile      string `json:"assignment_file"`
 	MaxSampleAgeSeconds int    `json:"max_sample_age_seconds"`
 }
-
 type qualifiedTarget struct {
-	bundle    qualification.Bundle
-	reader    *qualification.AuthorityReader
-	collector *collector.FleetCollector
-	maxAge    time.Duration
+	assignment qualification.Assignment
+	collector  *collector.FleetCollector
+	maxAge     time.Duration
 }
 
-func qualifiedHandler(settings settings, collectors map[string]*collector.FleetCollector, timeout time.Duration) (http.Handler, error) {
+func qualifiedHandler(settings settings, collectors map[string]*collector.FleetCollector, timeout time.Duration) (http.Handler, *tls.Config, error) {
 	unavailable := errors.New("invalid qualified source configuration")
-	paths := []string{settings.filename, settings.ActiveGenerationFile}
+	if settings.QualifiedListener == nil {
+		return nil, nil, unavailable
+	}
+	listener := settings.QualifiedListener
+	paths := []string{settings.filename, listener.CertificateFile, listener.KeyFile, listener.ClientCAFile}
 	for target, config := range settings.Qualified {
-		if collectors[target] == nil || config.BundleFile == "" || config.APICAFile == "" || config.MaxSampleAgeSeconds < 1 || config.MaxSampleAgeSeconds > 600 || (config.APITokenFile == "" && (config.APICertificateFile == "" || config.APIKeyFile == "")) || (config.APITokenFile != "" && (config.APICertificateFile != "" || config.APIKeyFile != "")) {
-			return nil, unavailable
+		if collectors[target] == nil || config.AssignmentFile == "" || config.MaxSampleAgeSeconds < 1 || config.MaxSampleAgeSeconds > 600 {
+			return nil, nil, unavailable
 		}
-		paths = append(paths, config.BundleFile, config.APICAFile)
-		for _, filename := range []string{config.APICertificateFile, config.APIKeyFile, config.APITokenFile, settings.Targets[target].CAFile} {
-			if filename != "" {
-				paths = append(paths, filename)
-			}
+		paths = append(paths, config.AssignmentFile)
+		if filename := settings.Targets[target].CAFile; filename != "" {
+			paths = append(paths, filename)
 		}
 	}
 	guard, err := qualification.NewGuard(paths)
-	if err != nil || !bytes.Equal(guard.Bytes(settings.filename), settings.body) || len(bytes.TrimSpace(guard.Bytes(settings.ActiveGenerationFile))) == 0 {
-		return nil, unavailable
+	if err != nil || !bytes.Equal(guard.Bytes(settings.filename), settings.body) {
+		return nil, nil, unavailable
+	}
+	tlsConfig, err := qualifiedTLS(listener, guard)
+	if err != nil {
+		return nil, nil, unavailable
 	}
 	targets := map[string]qualifiedTarget{}
 	for target, config := range settings.Qualified {
-		var bundle qualification.Bundle
-		if len(guard.Bytes(config.APICAFile)) == 0 {
-			return nil, unavailable
-		}
-		body := guard.Bytes(config.BundleFile)
+		var assignment qualification.Assignment
+		body := guard.Bytes(config.AssignmentFile)
 		decoder := json.NewDecoder(bytes.NewReader(body))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&bundle) != nil || decoder.Decode(new(any)) != io.EOF || bundle.Validate(time.Now()) != nil || bundle.Target != target {
-			return nil, unavailable
+		if decoder.Decode(&assignment) != nil || decoder.Decode(new(any)) != io.EOF || assignment.Validate() != nil || assignment.Target != target {
+			return nil, nil, unavailable
 		}
 		var presence struct {
 			Sensors []struct {
@@ -70,32 +66,26 @@ func qualifiedHandler(settings settings, collectors map[string]*collector.FleetC
 			} `json:"sensors"`
 		}
 		if json.Unmarshal(body, &presence) != nil {
-			return nil, unavailable
+			return nil, nil, unavailable
 		}
 		for _, sensor := range presence.Sensors {
 			if sensor.Component == nil {
-				return nil, unavailable
+				return nil, nil, unavailable
 			}
 		}
 		source := settings.Targets[target]
 		if source.CAFile != "" && !bytes.Equal(guard.Bytes(source.CAFile), settings.loadedCA[target]) {
-			return nil, unavailable
+			return nil, nil, unavailable
 		}
-		if bundle.Endpoint != source.Endpoint || bundle.SystemPath != source.SystemPath || bundle.ChassisPath != source.ChassisPath {
-			return nil, unavailable
+		if assignment.Endpoint != source.Endpoint || assignment.SystemPath != source.SystemPath || assignment.ChassisPath != source.ChassisPath {
+			return nil, nil, unavailable
 		}
-		reader, err := qualification.NewAuthorityReader(qualification.TransportConfig{
-			Endpoint: config.APIEndpoint, Authority: bundle.ProjectAuthority, CA: guard.Bytes(config.APICAFile), Certificate: guard.Bytes(config.APICertificateFile), Key: guard.Bytes(config.APIKeyFile), BearerToken: strings.TrimSpace(string(guard.Bytes(config.APITokenFile))), Timeout: timeout, MaxResponseBytes: 2 << 20,
-		})
-		if err != nil {
-			return nil, unavailable
-		}
-		targets[target] = qualifiedTarget{bundle: bundle, reader: reader, collector: collectors[target], maxAge: time.Duration(config.MaxSampleAgeSeconds) * time.Second}
+		targets[target] = qualifiedTarget{assignment: assignment, collector: collectors[target], maxAge: time.Duration(config.MaxSampleAgeSeconds) * time.Second}
 	}
 	if guard.Check() != nil {
-		return nil, unavailable
+		return nil, nil, unavailable
 	}
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	scrape := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet {
 			writer.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -106,13 +96,13 @@ func qualifiedHandler(settings settings, collectors map[string]*collector.FleetC
 			return
 		}
 		target, found := targets[query.Get("target")]
-		if !found || query.Get("revision") != target.bundle.Revision() {
+		if !found || query.Get("revision") != target.assignment.Revision() {
 			http.Error(writer, "qualified source unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		ctx, cancel := context.WithTimeout(request.Context(), timeout)
 		defer cancel()
-		metrics, err := target.collector.CollectQualified(ctx, target.bundle, target.reader, guard, target.maxAge)
+		metrics, err := target.collector.CollectQualified(ctx, target.assignment, guard, target.maxAge)
 		if err != nil {
 			http.Error(writer, "qualified source unavailable", http.StatusServiceUnavailable)
 			return
@@ -133,19 +123,15 @@ func qualifiedHandler(settings settings, collectors map[string]*collector.FleetC
 			}
 		}
 		now := time.Now()
-		if target.bundle.Validate(now) != nil {
-			guard.Invalidate()
-			err = unavailable
-		}
 		for _, family := range families {
 			for _, metric := range family.Metric {
 				observed := time.UnixMilli(metric.GetTimestampMs())
-				if metric.TimestampMs == nil || observed.After(now) || now.Sub(observed) >= target.maxAge || !observed.After(target.bundle.QualifiedAt) {
+				if metric.TimestampMs == nil || observed.After(now) || now.Sub(observed) >= target.maxAge {
 					err = unavailable
 				}
 			}
 		}
-		if err != nil || ctx.Err() != nil || guard.Check() != nil {
+		if err != nil || ctx.Err() != nil || guard.Check() != nil || request.TLS == nil || !qualifiedClient(*request.TLS, listener.ClientURISAN) {
 			http.Error(writer, "qualified source unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -153,7 +139,27 @@ func qualifiedHandler(settings settings, collectors map[string]*collector.FleetC
 		writer.Header().Set("Cache-Control", "no-store")
 		writer.WriteHeader(http.StatusOK)
 		_, _ = writer.Write(body.Bytes())
-	}), nil
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/scrape/qualified", scrape)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || !qualifiedClient(*r.TLS, listener.ClientURISAN) {
+			http.Error(w, "qualified caller denied", http.StatusForbidden)
+			return
+		}
+		if guard.Check() != nil {
+			http.Error(w, "qualified source unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}), tlsConfig, nil
 }
 
 type bufferedMetrics []prometheus.Metric

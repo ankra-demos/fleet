@@ -148,9 +148,12 @@ deployed or that its authorization has been verified.
 
 - **Fleet sensor publication:** Fleet owns read-only collection and qualification,
   physical-to-Device binding, inventory-owner attribution, source freshness, safe
-  labels, and the approved fan and temperature samples. The narrow publisher
-  reads inventory directly. Device and Project labels on sensor samples remain
-  its responsibility. Inventory ownership applies regardless of allocation or
+  labels, and the approved fan and temperature samples. The
+  [qualified exporter](trusted-assignment.md) trusts static control-plane targets,
+  owner labels, and sensor maps without inventory polling or assignment expiry.
+  Stale ownership and target removal are control-plane responsibilities; the
+  registration/removal controller is subsequent work, not implemented here.
+  The standalone publisher library retains its separate direct-inventory contract. Inventory ownership applies regardless of allocation or
   custody; Metal consumer publication has a separate activation/release contract.
 - **Control-plane resource metadata:** The optional
   [metadata policy bundle](resource-metadata.md) contains Fleet-owned `ResourceMetricsPolicy`
@@ -164,9 +167,7 @@ deployed or that its authorization has been verified.
   an authorization source for the sensor publisher, and neither feed grants
   access merely by attaching a Project label.
 
-The metadata feed is not a synchronous prerequisite for sensor delivery. A
-future replacement of direct authority reads with a metrics join would require
-a separate review of freshness and failure semantics. Qualify actual emitted
+The metadata feed is not a synchronous prerequisite for sensor delivery. A metrics join is not needed to authorize trusted assignments. Qualify actual emitted
 identity attributes and downstream label transforms; do not assume automatic
 Project UID attachment from design documentation. Independently prove inventory
 read authorization for each integration rather than relying on reader-role
