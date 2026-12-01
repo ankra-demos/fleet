@@ -20,6 +20,12 @@ Synthetic tests cover these components; they are not an end-to-end consumer
 service. Qualified read-only credentials, verified handoff activation, a fenced
 authority adapter, and tenant query/export isolation remain deployment gates.
 
+A separate [inventory-owner Device projection](device-owner-integration.md)
+implements qualified fan and temperature projection to the inventory-owning
+Project irrespective of allocation or custody state. The [independent publisher](device-owner-publisher.md)
+adds a tested runtime adapter; neither component is a deployed customer path.
+They do not change the Metal allocation or activation contract.
+
 - [Summary](#summary)
 - [Motivation](#motivation)
 - [Proposal](#proposal)
@@ -28,6 +34,7 @@ authority adapter, and tenant query/export isolation remain deployment gates.
   - [Relationship to other proposals](#relationship-to-other-proposals)
   - [Risks and mitigations](#risks-and-mitigations)
 - [Design details](#design-details)
+  - [Telemetry ownership boundary](#telemetry-ownership-boundary)
   - [Architecture and data flow](#architecture-and-data-flow)
   - [Target and credential lifecycle](#target-and-credential-lifecycle)
   - [Telemetry account operation](#telemetry-account-operation)
@@ -133,7 +140,51 @@ For each server they hold:
 
 ## Design details
 
+### Telemetry ownership boundary
+
+The inventory rollout uses two complementary, independently qualified feeds.
+This ownership decision does not establish that either customer-facing feed is
+deployed or that its authorization has been verified.
+
+- **Fleet sensor publication:** Fleet owns read-only collection and qualification,
+  physical-to-Device binding, inventory-owner attribution, source freshness, safe
+  labels, and the approved fan and temperature samples. The narrow publisher
+  reads inventory directly. Device and Project labels on sensor samples remain
+  its responsibility. Inventory ownership applies regardless of allocation or
+  custody; Metal consumer publication has a separate activation/release contract.
+- **Control-plane resource metadata:** The optional
+  [metadata policy bundle](resource-metadata.md) contains Fleet-owned `ResourceMetricsPolicy`
+  definitions; `milo-os/resource-metrics` evaluates them against resource objects.
+  This feed describes supported identity and resource-state facts, not sensor
+  readings. Empty Device status does not establish proposed lifecycle conditions.
+  Do not add sensor samples to Kubernetes status or extend resource-metrics into
+  an external Prometheus query engine.
+- **Shared telemetry:** Existing infrastructure owns ingestion, storage,
+  federation, and customer query/export authorization. Resource metadata is not
+  an authorization source for the sensor publisher, and neither feed grants
+  access merely by attaching a Project label.
+
+The metadata feed is not a synchronous prerequisite for sensor delivery. A
+future replacement of direct authority reads with a metrics join would require
+a separate review of freshness and failure semantics. Qualify actual emitted
+identity attributes and downstream label transforms; do not assume automatic
+Project UID attachment from design documentation. Independently prove inventory
+read authorization for each integration rather than relying on reader-role
+aggregation alone.
+
+The initial sensor rollout retains existing name-based customer query grants.
+UID-pinned query grants, Project-recreation isolation, and a broad IAM redesign
+are explicitly deferred. This does not relax the publisher's least-privilege
+identity, certificate, or cross-Project isolation requirements. Finish and prove
+the sensor path first; metadata policies can be validated and deployed separately.
+
 ### Architecture and data flow
+
+The diagrams and allocation-based recording-rule flow below describe the broader
+Metal consumer proposal, not the initial inventory-owner runtime. For that
+runtime, the [Device publisher](device-owner-publisher.md) is the authoritative
+safe sensor projection; resource metadata is a separate feed under the ownership
+boundary above, not a new join dependency.
 
 Fleet uses the open-source `idrac_exporter` and contributes the changes it
 needs [upstream](#upstream-work). Each metric family has one writer: the
@@ -255,6 +306,11 @@ Fleet controller under the same admission rules, and adds a row for this kind
 to its recovery table.
 
 ### Tenant attribution
+
+This section describes the Metal Machine consumer product. Fleet Device metrics
+always belong to the current inventory-owning Project, including while allocated;
+see the separate [Device contract](device-owner-integration.md). Its visibility
+is `inventory_owner`, and allocation activation/release gates do not apply to it.
 
 Fleet resolves a tenant from this chain of identities: Device (the physical
 asset), MachineCapacity (provider supply), MachineAllocation (the allocation),

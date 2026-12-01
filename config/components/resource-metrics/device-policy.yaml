@@ -1,0 +1,27 @@
+apiVersion: resourcemetrics.miloapis.com/v1alpha1
+kind: ResourceMetricsPolicy
+metadata:
+  name: fleet-device-metadata
+spec:
+  metricNamePrefix: fleet
+  generators:
+    - name: device-metadata
+      resource:
+        group: fleet.datumapis.com
+        version: v1alpha1
+        resource: devices
+      families:
+        - name: device_info
+          help: Observed Device identity and declared asset lifecycle; not readiness or allocation eligibility.
+          type: gauge
+          metrics:
+            - value: "1.0"
+              labels:
+                - name: device
+                  value: object.metadata.name
+                - name: namespace
+                  value: object.metadata.namespace
+                - name: device_uid
+                  value: object.metadata.uid
+                - name: lifecycle
+                  value: "!has(object.spec.lifecycle) || object.spec.lifecycle == '' ? 'Active' : (object.spec.lifecycle in ['Active', 'Decommissioning', 'Retired'] ? object.spec.lifecycle : 'Unknown')"
