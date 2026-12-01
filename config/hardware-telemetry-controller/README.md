@@ -1,159 +1,115 @@
-# Dynamic hardware telemetry controller
+# Shared hardware telemetry controller
 
-This is an inactive deployment example (`replicas: 0`), not a production rollout.
-The executable reconciles explicitly configured Projects/namespaces. It does not
-discover all Projects, create inventory, allocate capacity, provision hardware,
-write BMC settings, or create BMC accounts.
+This is an inactive, synthetic deployment example. The controller Deployment has
+zero replicas, placeholder images and no embedded credentials. The CLI additionally
+requires `--active`; the example supplies that flag so deliberate scaling is the
+activation step. No live workload, endpoint or delivery readiness is implied.
+See the [architecture](../../docs/enhancements/hardware-telemetry/architecture.md).
 
-## Build and test
+## Operator inputs and ownership
 
-From the repository root:
+Supply an immutable Secret named by `baselineSecret` containing `config.json`
+(raw exporter configuration), `collector.json` (raw Collector configuration), and
+every referenced file. The baseline must be raw-only, not previously generated
+output or the earlier attributed fixed-device proof. Migrate that proof separately.
+Secret data never belongs in this repository. Baseline replacements use a new name.
+Fleet preserves raw configuration and unrelated pipelines while adding attributed
+targets and the dedicated metrics pipeline. Optional `Render.RemoteWriteExporter`
+selects an existing baseline Remote Write exporter, preserving its authentication
+and TLS options and requiring its endpoint to equal `Render.RemoteWriteURL`.
 
-```sh
-go build -o /tmp/fleet-hardware-telemetry-controller ./cmd/fleet-hardware-telemetry-controller
-go test ./internal/hardwaretelemetrycontroller ./cmd/fleet-hardware-telemetry-controller
-/tmp/fleet-hardware-telemetry-controller --help
+The operator creates and owns the existing `sourceDeployment` and
+`collectorDeployment` (each has exact `name` and `volume` fields). These are separate
+Deployments in `Render.Namespace`, with positive replicas, nonempty selectors,
+`spec.strategy.type: Recreate`, and no paused or deleting state. A controlling
+ownerReference is rejected: an OpenTelemetry Operator-generated Deployment is
+not directly eligible. An opt-in annotation and Flux ignore cannot prevent the
+Operator overwriting fields. Reviewed infrastructure must transfer shared workload
+ownership first, or a future integration must target its authoritative owner CR.
+This package performs neither migration. Both existing Deployments must opt in:
+
+```yaml
+metadata:
+  annotations:
+    fleet.datumapis.com/telemetry-controller: hardware-primary
 ```
 
-To run after preparing approved local configuration and credentials:
+The designated volume is a nonoptional Secret volume with no `items` projection.
+At least one regular container mounts the whole volume read-only at `/run/telemetry`;
+every mount of that volume must use that path and omit `subPath` and `subPathExpr`.
+Source reads `/run/telemetry/config.json`, Collector `/run/telemetry/collector.json`.
+Operator-owned leaf TLS volumes remain at `/run/telemetry-server` and
+`/run/telemetry-client`; supply the configured server/client Secrets with `tls.crt`,
+`tls.key`, and `ca.crt`. The operator owns command arguments, TLS mounts, Services,
+networking, images, scheduling, availability and all other workload fields.
+The full generation includes source credentials and Collector configuration in
+the same protected Secret; both workloads can read all its keys, including BMC
+credentials. This intentionally assumes shared trusted site custody, not per-key
+or per-workload credential isolation. Input leaf TLS mounts are separate but this
+controller does not establish RBAC/key isolation between the workloads.
+
+Flux must ignore exactly the handed-off designated volume's `secret.secretName`
+and `spec.template.metadata.annotations[fleet.datumapis.com/telemetry-generation]`.
+This package does not configure Flux ignores: verify them in the actual owning
+Kustomization before activation. ESO may supply input credentials/baseline but
+must never write Fleet-generated immutable Secrets. No annotation means no patch.
+RBAC permits get/patch only on the two named Deployments: change `resourceNames`
+together with configuration. There is no Deployment create/delete, ReplicaSet,
+federation, Service, or downstream telemetry policy permission.
+
+## Restart and recovery protocol
+
+Each reconciliation preflights both workloads before any workload patch. A durable
+site ConfigMap stores desired/raw immutable generation references, workload UIDs,
+all previously used ledger keys, current transition phase and last applied revision.
+Desired transition intent is persisted before generation creation and rollout.
+Generated Secrets contain complete configuration and files, not incremental patches.
+The only workload writes are UID/resourceVersion-guarded JSON patches of the two
+handed-off fields. Operator annotations and all other spec fields remain untouched.
+
+1. Restart the Collector onto a raw-only generation; wait for full convergence.
+2. Restart the source onto the desired generation; wait for full convergence.
+3. Restart the Collector onto that same desired generation; only then mark applied.
+
+`Recreate` and full mounts avoid stale assignment files and old/new attributed
+scrapers sharing changing identities. Restarts temporarily interrupt raw telemetry;
+there is no hot-reload claim. A newer desired generation restarts this protocol at
+the raw-only stage. Phase retries reuse immutable content and recorded intent.
+Applied means both named workloads have matching revisions and replica counts,
+observed Deployment generations, and Ready running Pods, with no old nonterminal
+selector-matching Pods. API failures, unavailable Pods and lost responses are
+unknown/pending, not applied. The controller never force-deletes Pods, scales
+workloads, or claims physical fencing across an unreachable node.
+
+Successful empty inventory removes all Fleet targets but retains raw configuration.
+Partial inventory preserves unknown targets from protected caches, withholds new
+or replacement discovery, and still processes confirmed removals, identity changes
+and credential revocations. Ledger ConfigMaps contain identity/mapping state and
+credential Secret references, never credential plaintext. Credential caches are
+owned immutable Secrets. No automatic deletion of generations, caches, retired
+ledgers or quarantine is implemented; operators must account for storage growth.
+Missing retained state creates durable quarantine and prevents rediscovery/ID reuse.
+Restore the original ledger/site state and investigate before explicitly removing
+quarantine. Old per-device worker state requires explicit operator migration;
+this controller never removes or adopts old workloads automatically.
+
+## Credentials and inventory
+
+Inventory reads use an explicit root Project-reader kubeconfig and Project-routed
+Device-reader clients. Local credentials are dedicated Secrets labeled
+`fleet.datumapis.com/telemetry-credential: "true"`, annotated with exact
+`fleet.datumapis.com/project`, `project-uid`, `device-namespace`, `device-name`, and
+`device-uid` identities. Their data has `endpoint`, `username`, `password`, and
+`tlsPublicKeySHA256`. Only one matching live credential is eligible. Discovery is
+read-only, time-bounded and TLS verified; no BMC credential appears in logging.
+
+## Validation
 
 ```sh
-/tmp/fleet-hardware-telemetry-controller \
-  --config=/secure/controller.json \
-  --kubeconfig=/secure/worker-cluster.kubeconfig \
-  --root-kubeconfig=/secure/project-reader.kubeconfig
+go test -race ./internal/hardwaretelemetrycontroller ./internal/hardwaretelemetryintegration ./cmd/fleet-hardware-telemetry-controller
+go vet ./internal/hardwaretelemetrycontroller ./cmd/fleet-hardware-telemetry-controller
+go build ./cmd/fleet-hardware-telemetry-controller
 ```
 
-Omit `--kubeconfig` for the worker cluster's in-cluster ServiceAccount. An optional
-`--project-kubeconfig` supplies a separate Project reader template; otherwise the
-root reader is copied through the existing `ProjectRESTConfig` helper. API calls
-have a 20-second request timeout. Discovery is independently bounded by
-`discoveryTimeoutSeconds`. Polling is serial and starts another cycle only after
-the previous cycle finishes; polling period is not a removal-latency guarantee.
-
-## Required prerequisites and permissions
-
-- Choose a stable authority identity for the root endpoint. A controller instance
-  has one authority and an explicit allowlist of Project names and namespaces.
-- The root reader needs `get` on each named
-  `resourcemanager.miloapis.com/v1alpha1` Project. The routed reader needs `list`
-  on `fleet.datumapis.com/v1alpha1` Devices in each configured namespace, plus
-  whatever Milo routing authorization the deployment requires. No Project-wide
-  discovery, inventory write, or administrative credential is required.
-- The Device API must already exist. This controller uses unstructured reads and
-  does not install or depend on a typed inventory API. Its adapter reads
-  `spec.lifecycle` (string; unset defaults to Active),
-  `spec.identity.systemUUID`, and `spec.bmc.endpoint`. Only nondeleting Active
-  Devices with a canonical UUID, a UID, and an HTTPS origin are eligible.
-- Supply `hardware-telemetry-project-reader` outside Git with a `kubeconfig` key;
-  the example deliberately does not fabricate one. Never label that Secret as a
-  telemetry credential.
-- Install the VMScrapeConfig CRD and configure the existing federation consumer
-  to select these controller-owned resources in `FederationNamespace`. No legacy
-  Flux HelmRelease, ESO ExternalSecret, Service, or exporter Operator resource is
-  mutated. Existing legacy collection is not automatically migrated or disabled.
-- Supply distinct source-server and collector-client TLS Secrets in the worker
-  namespace. Each has `tls.crt`, `tls.key`, and `ca.crt`. Certificates must satisfy
-  the configured server DNS name and collector URI SAN. TLS issuance/renewal stays
-  with its existing owner; the controller only reads the Secrets.
-- Replace image placeholders with verified immutable source and Collector image
-  digests. Configure the private remote-write and federation endpoints. The
-  example's namespace and backend hostnames are illustrative, not provisioned.
-- Use one dedicated namespace and the fixed
-  `fleet-hardware-telemetry-controller` Lease for this controller domain. The
-  example precreates that Lease; RBAC permits only `get/update` on that exact
-  Lease. All replicas and controller IDs in that namespace compete for it.
-  Separate installations/namespaces are **not** a global distributed lock.
-
-The example grants local namespaced Secret reads and owned workload writes.
-Kubernetes RBAC cannot enforce the credential label or ownership labels; the
-controller enforces these checks. Anyone able to edit its configuration, state,
-or labeled credentials is trusted. Isolate the namespace, restrict Secret/state
-writers, and apply deployment-specific egress policy. If federation uses another
-namespace, move the VMScrapeConfig Role rule into a narrowly scoped Role/Binding
-there instead of granting cluster-wide permissions.
-
-## Credential contract
-
-Create a separate, read-only BMC telemetry account through its existing owner.
-Its local Secret must have label `fleet.datumapis.com/telemetry-credential: "true"`
-and all five exact annotations:
-
-| Annotation (prefix `fleet.datumapis.com/`) | Value |
-| --- | --- |
-| `project` | Configured Project name |
-| `project-uid` | Current root Project UID |
-| `device-namespace` | Device namespace |
-| `device-name` | Device name |
-| `device-uid` | Current Device UID |
-
-Secret data keys are `username`, `password`, `tlsPublicKeySHA256`, and `endpoint`.
-The endpoint must exactly equal `Device.spec.bmc.endpoint`, and the pin must be
-the verified SHA-256 SPKI hex digest. No discovery/admin Secret is reused or
-implicitly selected. Multiple matching labeled Secrets reject the Device even
-if their data agrees. Missing, deleting, wrongly bound, or incomplete credentials
-withdraw the worker and federation. Endpoint or physical UUID collisions across
-the configured inventory reject every conflicting target.
-
-## Durable state and lifecycle
-
-Owned `telemetry-state-<identity hash>` ConfigMaps retain the Device identity,
-sensor-ID ledger, discovered assignment, last successful discovery time, input
-digest, and exact managed resource references. The key includes authority,
-Project UID, and Device UID. The ledger is monotonically assigned sensor identity,
-not a lease, authority epoch, or expiry. It is persisted **before workload
-effects** and retained after removal so reactivation cannot silently reuse
-sensor component numbers. Back up these ConfigMaps; automatic state pruning is
-not implemented. The state-list bound is four times `maxTargets` and exceeding
-it fails closed until the operator raises the bound or safely archives state.
-
-Missing state with existing owned resources creates a durable quarantine before
-withdrawing federation and the Deployment. It never rediscovers with an empty
-ledger. Immutable Secrets remain for diagnosis. Reconciliation stays blocked
-until an operator restores the original ledger/state and explicitly removes the
-quarantine; do not delete quarantine as an automatic repair. A Project-UID change
-is a new ledger identity, not an automatic transfer of component IDs between
-Projects. Old state remains retained, but cross-Project ledger migration is not
-implemented.
-
-Every cycle reads Project identity and routed inventory. Successful ineligible
-observations withdraw before any discovery. A failed list is unknown, never an
-empty inventory. API errors stop new work but do not invent deletion. Previously
-observed removals in other successful scopes are still processed. Discovery runs
-on initial activation, changed inputs, or elapsed `refreshIntervalSeconds`, not
-every poll; its last success survives restart. A transient refresh failure keeps
-the unchanged prior assignment and reports reconciliation incomplete. No
-assignment expiry, data-plane inventory credential, or active-generation marker
-is introduced.
-
-Replacement hashes complete rendered resources plus Device, credential values
-and UID/resourceVersion, renderer configuration, and TLS Secret
-UID/resourceVersion/data hashes. Old federation is deleted and observed absent,
-then the old Deployment is deleted and observed absent, then its labeled Pods
-must be absent before replacement. Failed deletion, stuck finalizers, Pod list
-errors, and partial writes block activation. Drift repair uses the same stop-
-before-start sequence rather than in-place updates. Retained references allow
-restart recovery even after only part of a generation was created. Foreign or
-unlabeled objects are never adopted, overwritten, or deleted.
-
-Keep controller ID and worker/federation namespaces stable. A different controller
-ID cannot take over existing state. To change namespaces or controller ID, drain
-with the old configuration first and use an explicit operator-reviewed migration;
-this implementation does not perform an ownership handoff.
-
-## Limits
-
-This is a polling controller with synthetic API lifecycle tests, not live BMC or
-production Kubernetes qualification. API absence is the implemented termination
-observation; it does not prove a process stopped on a partitioned node or after a
-force deletion. Lease election is single-writer coordination, not external
-fencing of paused processes. Losing leadership cancels requests and exits, and
-does not voluntarily release the Lease before cancellation. Do not force-delete
-worker Pods to bypass uncertain termination. A deployment must establish its own
-node-failure fencing before claiming a stronger physical guarantee.
-
-Deleting a VMScrapeConfig does not acknowledge that every federation consumer has
-reloaded. Queued or already stored samples retain their original labels and
-timestamps. There is no historical-data erasure or tenant query-authorization
-implementation here. Rendered workload existence is not a hardware-readiness
-claim; this controller does not publish a Device status condition.
+Fake API tests simulate Deployment/Pod convergence; the controller itself never
+sets workload status. These tests are not a live Kubernetes rollout qualification.

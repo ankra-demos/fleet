@@ -1,123 +1,87 @@
-# Device-driven hardware telemetry
+# Device-driven shared telemetry configuration
 
-> Superseded deployment model: the [BMC telemetry architecture](architecture.md)
-> proposes integrating dynamic targets into the existing shared exporter and
-> OpenTelemetry Collector. This document records the per-device worker
-> implementation in PR #293; it is not the approved rollout architecture. Keep its
-> installation inactive while the integration is revised.
+The [architecture enhancement](architecture.md) defines the target design: Fleet
+is a producer of telemetry configuration, not a workload-per-Device or metrics
+distribution service. Shared configuration composition and application replace the
+original PR #293 worker implementation. Deployment remains inactive until review
+and a separate staging rollout are complete; synthetic integration is not live
+delivery verification.
 
-## Scope and implementation status
+## Inventory and discovery
 
-This work replaces manual per-Device assignment, receiver, and federation editing
-with a dedicated control-plane reconciler. The executable, discovery, rendering,
-and synthetic registration/removal integration are implemented. See the
-[installation and command guide](../../../config/hardware-telemetry-controller/README.md).
-It is not a claim that the controller is deployed, that every
-registered Device is reachable, or that automatic reassignment has been verified
-against live customer queries.
+The reconciler observes authorized root Project identities and routed Device lists
+within explicitly configured Projects and namespaces. Registration is dynamic
+within that scope; adding another Project is still an installation change. This
+selection is independent of Metal allocation and ServiceConsumer engagement.
 
-The controller is separate from the Metal manager: inventory-owner telemetry must
-not depend on a Metal allocation or an active Metal ServiceConsumer. Inventory
-Projects and namespaces are installation-level authorized scope. Within that scope,
-Devices are discovered automatically rather than enumerated in controller config.
-Adding another Project to that scope remains an installation configuration change;
-this is not automatic discovery of every Project in the platform.
+The registrar owns Device identity, lifecycle, and BMC endpoint. Dedicated protected
+credential inputs bind the exact Project and Device incarnations to read-only BMC
+credentials and approved TLS trust. Registration does not create an account or
+establish trust. The reconciler does not write Device spec/status, reset BMCs, or
+change host power.
 
-## Inputs and writer ownership
+Bounded GET-only discovery verifies physical identity and discovers supported
+legacy Thermal sensors. A durable per-Device mapping retains component IDs,
+including disappeared entries. Persist it before generating active configuration;
+missing state is not permission to start over with recycled IDs. See the
+[discovery contract](../../../internal/hardwaretelemetrydiscovery/README.md) for
+hardware limits and identity scope.
 
-The registrar remains the writer of Device identity and placement. The existing
-BMC discovery controller remains the writer of discovery status. Telemetry reads
-Device identity, lifecycle, and BMC endpoint; it does not write Device spec or
-status, provision accounts, reset a BMC, or change host power.
+## Shared configuration, not shared ownership
 
-Site-local, explicitly designated telemetry credential Secrets select the Devices
-this installation may contact. They bind exact Project and Device UIDs as well as
-names, and carry dedicated read-only credentials and an independently approved
-BMC public-key pin. Registration alone does not establish credentials or trust.
-Discovery/admin credential Secrets are not implicitly eligible.
+The operator provides a protected immutable baseline containing existing raw
+source configuration, unrelated Collector configuration, and referenced files.
+Compose each desired generation from that baseline plus the current eligible
+Assignments, not by incrementally editing the previous generated output. This
+keeps removal deterministic and preserves unrelated configuration.
 
-Flux owns the controller installation, static network policy, and certificate
-issuance. The telemetry controller owns only its separately named generated
-workers, immutable configuration Secrets, sensor mapping state, and federation
-resources. It must not overwrite the existing fixed-device Flux resources or
-Secrets produced by ESO. Switching an existing Device to dynamic management
-requires withdrawing its old qualified source and federation first, so that the
-same Device is not published twice.
+Each Assignment uses the existing compiler to produce a Collector job. The
+Collector performs all Project, Device, and component attribution, then exports
+to an explicitly configured Platform Telemetry metrics ingress using Prometheus
+Remote Write. Preserve the designated transport's authentication and TLS options.
+Do not infer metrics support from an OTLP receiver on a logs-only gateway.
+The reconciler does not create VMScrapeConfig or customer export resources.
 
-## Sensor discovery and identity
+Flux retains ownership of workload installation, images, scheduling, replicas,
+network policy, and PKI. An explicit operator handoff grants the reconciler only
+the named existing workloads' generation volume references and rollout annotation.
+Flux must not reconcile those same fields, and ESO must not write the generated
+Secrets. An opt-in flag alone does not configure that external writer handoff.
+No existing workload is adopted implicitly; no per-Device workload is created.
 
-The control plane performs bounded, authenticated, GET-only Redfish discovery
-after validating the BMC key pin. It identifies the Device by system UUID and
-checks system/chassis associations before constructing the sensor assignment.
-Absent sensors and sensors without numerical readings remain part of the identity
-map; their absence does not become a zero-valued metric.
+## Coordinated application
 
-The sensor ledger is a durable component-ID mapping, not an ownership ledger or
-lease. It prevents response ordering and process restarts from assigning an old
-metric identity to another sensor. Component allocation is persisted before
-starting a worker. Removal does not free an ID for reuse within that Device's
-lifetime. A different Device UID has a separate mapping. The ledger cannot prove
-that a physical replacement with identical BMC-reported identity fields occurred;
-that information remains the responsibility of inventory and hardware identity.
+The exporter currently requires restart for protected-input changes. The selected
+initial application contract uses existing Recreate Deployments and full Secret
+volume mounts, with guarded updates of only the handed-off fields:
 
-An Assignment and its Collector receiver are generated from the same snapshot.
-They use the existing [trusted assignment contract](trusted-assignment.md), without
-expiry, management API credentials, per-scrape inventory queries, or generation
-markers. Sample-age checks remain checks on observations, not assignment leases.
+1. Persist the desired immutable generation and transition state before patching.
+2. Apply baseline-only configuration to the Collector and observe convergence,
+   withdrawing generated scrape jobs before changing their source mappings.
+3. Apply the desired generation to the exporter and observe convergence.
+4. Apply matching desired configuration to the Collector and observe convergence.
 
-## Worker lifecycle
+The controller resumes incomplete transitions after restart rather than claiming
+an uncertain patch or termination succeeded. Both named workloads must satisfy
+the handoff contract before any patch. Shared restarts can interrupt raw collection;
+preserving raw configuration is not a guarantee of uninterrupted service.
 
-Each eligible Device has a separate worker Deployment containing the qualified
-exporter and stock Collector. They communicate over loopback mTLS. The source's
-raw listener is loopback-only and has no Service. Existing operator raw workloads
-are not changed by this controller.
+Confirmed removal and identity changes must not be hidden by a failure to read
+another inventory scope. Conversely, a failed list is unknown, not empty. The
+shared application path must handle both without activating stale replacements.
+Credential and TLS rotations also require reconciliation. Assignments do not
+expire, and the data plane does not poll inventory or require generation markers.
 
-Separate workers isolate configuration changes: changing one Device does not
-restart every Device's source. Replacement withdraws the worker's federation,
-stops its old Deployment, and waits for old Pods to disappear before installing
-the new immutable configuration and worker. The transition includes credential
-and certificate version changes, not only the Assignment revision.
+## Verification and rollout boundaries
 
-Deletion, retirement, loss of the designated credential, or a confirmed identity
-change causes withdrawal. A failed inventory list is not an empty inventory and
-must not delete all workers. An uncertain termination is not successful cleanup.
-Periodic reconciliation repairs incomplete operations after controller restart.
-Leader election and ownership checks prevent concurrent installations from
-silently taking over each other's resources.
+The [installation guide](../../../config/hardware-telemetry-controller/README.md)
+and package tests must describe the actual application contract as implementation
+converges. Synthetic lifecycle tests are not proof of live API rollout, BMC load,
+ingestion, or query routing. API-observed Pod absence is not node-partition fencing;
+queued and historical samples retain their original identity and timestamps.
 
-This is eventual control-plane reconciliation, not an atomic transaction with
-Device ownership changes. A stronger zero-old-owner-delivery guarantee would
-require the ownership writer to coordinate withdrawal acknowledgement. Previously
-queued or stored samples retain their original attribution; removing a worker
-does not erase history. This implementation does not reintroduce data-plane
-ownership checks to disguise that distinction.
-
-## Transport, labels, and presentation
-
-The worker preserves BMC TLS/UUID checks, scraper mTLS, source timestamps,
-temperature-context normalization, finite values, and missingness. Federation
-selects the exact Device and Project identities and the two existing sensor
-families. The seven business labels remain unchanged.
-
-Human-readable hostname, Project name, and rack selection should use the separate
-[resource metadata feed](resource-metadata.md). Sensor discovery does not invent
-placement or rename inventory identities. The existing fixed-device dashboard
-aliases are presentation configuration, not a source of controller assignments.
-
-## Rollout boundaries
-
-The example installation must remain inactive until its authorized Project scope,
-dedicated credential bindings, image digests, certificates, and network routes are
-configured. Static policies must allow controller-to-BMC discovery and worker
-remote write without changing ownership of shared telemetry components.
-
-The existing raw exporter and a separate qualified worker do not share an
-in-process request gate. Discovery is also a separate client. Installation must
-account for their combined BMC request/session budget; per-worker serialization
-does not provide a distributed per-BMC limit. Do not claim that leaving raw
-configuration untouched proves unchanged hardware load.
-
-Synthetic lifecycle and transport tests precede adversarial review. Live rollout
-must then verify automatic registration and removal, credential/certificate
-rotation, correct labels and freshness for both metric families, and customer
-Project routing. A successfully rendered Deployment alone proves none of these.
+A separate reviewed infra rollout must establish the immutable baseline, exact
+workload handoff, inventory scope, protected inputs, supported ingress and sender
+authentication/TLS/network path, and storage-to-Project-query linkage. Retire the
+fixed-device proof's duplicate collection and federation only as part of that
+migration. Any required internal federation belongs to Platform Telemetry.

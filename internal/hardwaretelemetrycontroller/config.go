@@ -34,9 +34,8 @@ var (
 	secrets          = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
 	deployments      = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 	pods             = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
-	federations      = schema.GroupVersionResource{Group: "operator.victoriametrics.com", Version: "v1beta1", Resource: "vmscrapeconfigs"}
 	ErrOwnership     = errors.New("telemetry resource ownership conflict")
-	ErrPending       = errors.New("telemetry predecessor termination unconfirmed")
+	ErrPending       = errors.New("shared telemetry generation convergence unconfirmed")
 	errTLSIneligible = errors.New("TLS credential missing, deleting, or incomplete")
 )
 
@@ -45,7 +44,15 @@ type Scope struct {
 	Namespaces []string `json:"namespaces"`
 }
 
+type Workload struct {
+	Name   string `json:"name"`
+	Volume string `json:"volume"`
+}
+
 type Config struct {
+	BaselineSecret          string                         `json:"baselineSecret"`
+	SourceDeployment        Workload                       `json:"sourceDeployment"`
+	CollectorDeployment     Workload                       `json:"collectorDeployment"`
 	Authority               string                         `json:"authority"`
 	Scopes                  []Scope                        `json:"scopes"`
 	Render                  hardwaretelemetryrender.Config `json:"render"`
@@ -59,10 +66,18 @@ func (config Config) Validate() error {
 	if config.Authority == "" || len(config.Authority) > 253 || len(config.Scopes) == 0 || config.MaxTargets < 1 || config.MaxTargets > 10000 || config.PollIntervalSeconds < 1 || config.RefreshIntervalSeconds < 1 || config.DiscoveryTimeoutSeconds < 1 || config.DiscoveryTimeoutSeconds > 120 {
 		return errors.New("authority, bounded scopes/targets, and positive polling/refresh/discovery limits required")
 	}
-	for _, value := range []string{config.Render.Namespace, config.Render.FederationNamespace} {
+	for _, value := range []string{config.Render.Namespace, config.SourceDeployment.Volume, config.CollectorDeployment.Volume} {
 		if len(validation.IsDNS1123Label(value)) != 0 {
-			return errors.New("explicit local and federation namespaces required")
+			return errors.New("explicit namespace and generation volume names required")
 		}
+	}
+	for _, value := range []string{config.BaselineSecret, config.SourceDeployment.Name, config.CollectorDeployment.Name} {
+		if len(validation.IsDNS1123Subdomain(value)) != 0 {
+			return errors.New("explicit baseline Secret and workload names required")
+		}
+	}
+	if config.SourceDeployment.Name == config.CollectorDeployment.Name {
+		return errors.New("source and Collector must be separate existing Deployments")
 	}
 	if config.Render.ControllerID == "" || len(validation.IsValidLabelValue(config.Render.ControllerID)) != 0 {
 		return errors.New("valid controller ID required")

@@ -1,172 +1,286 @@
 package hardwaretelemetryrender
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"path"
-	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"go.datum.net/fleet/internal/hardwareotelconfig"
 	"go.datum.net/fleet/internal/hardwarequalification"
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
+	yamlv3 "go.yaml.in/yaml/v3"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 )
 
 type Config struct {
-	Namespace, FederationNamespace, ControllerID string
-	SourceImage, CollectorImage                  string
-	ServerTLSSecret, ClientTLSSecret             string
-	ServerName, ClientURISAN                     string
-	RemoteWriteURL, FederationTarget             string
-	MaxSampleAgeSeconds                          int
+	Namespace, ControllerID, GenerationName string
+	SourceURL                               string
+	ServerTLSSecret, ClientTLSSecret        string
+	ServerName, ClientURISAN                string
+	RemoteWriteURL, RemoteWriteExporter     string
+	MaxSampleAgeSeconds                     int
 }
 
 type Credential struct {
 	Username, Password, SPKISHA256 string
 }
 
+type Target struct {
+	Assignment hardwarequalification.Assignment
+	Credential Credential
+}
+
+type Inputs struct {
+	SourceConfig, CollectorConfig []byte
+	Files                         map[string][]byte
+}
+
 type Resources struct {
 	Name, Revision string
-	Objects        []*unstructured.Unstructured
+	Files          map[string][]byte
 }
 
 const (
-	controllerLabel    = "fleet.datumapis.com/telemetry-controller"
-	workerLabel        = "fleet.datumapis.com/telemetry-worker"
-	revisionKey        = "fleet.datumapis.com/telemetry-revision"
-	sourceDirectory    = "/run/telemetry"
-	clientDirectory    = "/run/telemetry-client"
-	serverDirectory    = "/run/telemetry-server"
-	collectorDirectory = "/run/collector"
+	sourceDirectory = "/run/telemetry"
+	clientDirectory = "/run/telemetry-client"
+	serverDirectory = "/run/telemetry-server"
+	maxBytes        = 1 << 20
+	receiverName    = "prometheus/fleet_hardware"
+	filterName      = "filter/fleet_hardware"
+	cleanupName     = "transform/fleet_hardware"
+	exporterName    = "prometheusremotewrite/fleet_hardware"
+	pipelineName    = "metrics/fleet_hardware"
 )
 
 var errInvalid = errors.New("invalid hardware telemetry render input")
 
-func Render(config Config, assignment hardwarequalification.Assignment, credential Credential) (Resources, error) {
-	if !validConfig(config) || assignment.Validate() != nil || !validCredential(credential) {
+func Render(config Config, inputs Inputs, targets []Target) (Resources, error) {
+	if !validConfig(config) || len(targets) > 256 || len(inputs.Files) > 1024 {
 		return Resources{}, errInvalid
 	}
-	transport := hardwareotelconfig.MTLS{CAFile: clientDirectory + "/ca.crt", CertFile: clientDirectory + "/tls.crt", KeyFile: clientDirectory + "/tls.key", ServerName: config.ServerName}
-	receiver, err := hardwareotelconfig.CompileAssignmentMTLS(assignment, "https://127.0.0.1:9349", transport)
+	total := len(inputs.SourceConfig) + len(inputs.CollectorConfig)
+	if total > maxBytes {
+		return Resources{}, errInvalid
+	}
+	files := make(map[string][]byte, len(inputs.Files)+len(targets)+2)
+	for name, body := range inputs.Files {
+		if !safeFilename(name) || name == "config.json" || name == "collector.json" || strings.HasPrefix(name, "assignment-") {
+			return Resources{}, errInvalid
+		}
+		total += len(body)
+		if total > maxBytes {
+			return Resources{}, errInvalid
+		}
+		files[name] = bytes.Clone(body)
+	}
+	if total > maxBytes {
+		return Resources{}, errInvalid
+	}
+	source, err := document(inputs.SourceConfig)
 	if err != nil {
 		return Resources{}, errInvalid
 	}
-	collector, err := collectorConfig(receiver, config.RemoteWriteURL)
-	if err != nil {
+	baselineTargets, ok := source["targets"].(map[string]any)
+	if !ok || len(baselineTargets) == 0 || len(baselineTargets)+len(targets) > 256 {
 		return Resources{}, errInvalid
 	}
-	source, err := json.Marshal(map[string]any{
-		"targets": map[string]any{assignment.Target: map[string]any{
+	collector, err := document(inputs.CollectorConfig)
+	if err != nil || !cleanBaseline(source, collector) {
+		return Resources{}, errInvalid
+	}
+	sorted := append([]Target(nil), targets...)
+	sort.Slice(sorted, func(left, right int) bool { return sorted[left].Assignment.Target < sorted[right].Assignment.Target })
+	jobs := make([]any, 0, len(sorted))
+	identities, physicals, endpoints, systems := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, target := range sorted {
+		assignment, credential := target.Assignment, target.Credential
+		if assignment.Validate() != nil || !validCredential(credential) {
+			return Resources{}, errInvalid
+		}
+		identity, _ := json.Marshal([]string{assignment.ProjectAuthority, assignment.ProjectUID, assignment.DeviceUID})
+		if identities[string(identity)] || physicals[assignment.PhysicalID] || endpoints[assignment.Endpoint] || systems[strings.ToLower(assignment.SystemUUID)] {
+			return Resources{}, errInvalid
+		}
+		identities[string(identity)], physicals[assignment.PhysicalID], endpoints[assignment.Endpoint] = true, true, true
+		systems[strings.ToLower(assignment.SystemUUID)] = true
+		transport := hardwareotelconfig.MTLS{CAFile: clientDirectory + "/ca.crt", CertFile: clientDirectory + "/tls.crt", KeyFile: clientDirectory + "/tls.key", ServerName: config.ServerName}
+		compiled, err := hardwareotelconfig.CompileAssignmentMTLS(assignment, config.SourceURL, transport)
+		if err != nil {
+			return Resources{}, errInvalid
+		}
+		var fragment map[string]any
+		if json.Unmarshal(compiled, &fragment) != nil {
+			return Resources{}, errInvalid
+		}
+		job := fragment["receivers"].(map[string]any)["prometheus/fleet_hardware_candidate"].(map[string]any)["config"].(map[string]any)["scrape_configs"].([]any)[0].(map[string]any)
+		digest := sha256.Sum256([]byte(assignment.Target))
+		suffix := hex.EncodeToString(digest[:])
+		job["job_name"] = "fleet-hardware-" + suffix
+		jobs = append(jobs, job)
+		filename := "assignment-" + suffix + ".json"
+		if _, exists := files[filename]; exists {
+			return Resources{}, errInvalid
+		}
+		files[filename], err = json.Marshal(assignment)
+		if err != nil {
+			return Resources{}, errInvalid
+		}
+		if !insert(source, "targets", assignment.Target, map[string]any{
 			"endpoint": assignment.Endpoint, "username": credential.Username, "password": credential.Password,
 			"spki_sha256": credential.SPKISHA256, "read_only_qualified": true,
 			"system_path": assignment.SystemPath, "chassis_path": assignment.ChassisPath,
-		}},
-		"qualified": map[string]any{assignment.Target: map[string]any{
-			"assignment_file": sourceDirectory + "/assignment.json", "max_sample_age_seconds": config.MaxSampleAgeSeconds,
-		}},
-		"qualified_listener": map[string]any{
-			"listen": "127.0.0.1:9349", "certificate_file": serverDirectory + "/tls.crt",
-			"key_file": serverDirectory + "/tls.key", "client_ca_file": serverDirectory + "/ca.crt", "client_uri_san": config.ClientURISAN,
-		},
-	})
+		}) || !insert(source, "qualified", assignment.Target, map[string]any{
+			"assignment_file": sourceDirectory + "/" + filename, "max_sample_age_seconds": config.MaxSampleAgeSeconds,
+		}) {
+			return Resources{}, errInvalid
+		}
+	}
+	if len(jobs) > 0 {
+		if !composeListener(source, config) || !composeCollector(collector, config, jobs) {
+			return Resources{}, errInvalid
+		}
+	}
+	files["config.json"], err = json.Marshal(source)
 	if err != nil {
 		return Resources{}, errInvalid
 	}
-	assigned, err := json.Marshal(assignment)
-	if err != nil || len(source)+len(assigned)+len(collector) > corev1.MaxSecretSize {
+	files["collector.json"], err = json.Marshal(collector)
+	if err != nil {
 		return Resources{}, errInvalid
 	}
-	files := map[string][]byte{"config.json": source, "assignment.json": assigned, "collector.json": collector}
-	identity, _ := json.Marshal([]string{assignment.ProjectAuthority, assignment.ProjectUID, assignment.DeviceUID})
-	identityHash := sha256.Sum256(identity)
-	name := "fleet-hw-" + hex.EncodeToString(identityHash[:16])
+	total = 0
+	for _, body := range files {
+		total += len(body)
+	}
+	if total > maxBytes {
+		return Resources{}, errInvalid
+	}
 	settings, err := json.Marshal(struct {
-		Version    string
-		Config     Config
-		Assignment hardwarequalification.Assignment
-		Credential Credential
-		Files      map[string][]byte
-	}{"v1", config, assignment, credential, files})
+		Version string
+		Config  Config
+		Files   map[string][]byte
+	}{"shared-v1", config, files})
 	if err != nil {
 		return Resources{}, errInvalid
 	}
 	digest := sha256.Sum256(settings)
-	revision := hex.EncodeToString(digest[:])
-	secretName := name + "-" + revision
-	metadata := func(namespace, objectName string) metav1.ObjectMeta {
-		return metav1.ObjectMeta{Name: objectName, Namespace: namespace,
-			Labels:      map[string]string{controllerLabel: config.ControllerID, workerLabel: name},
-			Annotations: map[string]string{revisionKey: revision}}
+	return Resources{Name: config.GenerationName, Revision: hex.EncodeToString(digest[:]), Files: files}, nil
+}
+
+func document(body []byte) (map[string]any, error) {
+	if len(body) == 0 {
+		return nil, errInvalid
 	}
-	secret := &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metadata(config.Namespace, secretName), Immutable: ptr.To(true), Type: corev1.SecretTypeOpaque, Data: files}
-	deployment := &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-		ObjectMeta: metadata(config.Namespace, name), Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To(int32(1)), RevisionHistoryLimit: ptr.To(int32(0)),
-			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{controllerLabel: config.ControllerID, workerLabel: name}},
-			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: metadata(config.Namespace, name).Labels, Annotations: metadata(config.Namespace, name).Annotations}, Spec: corev1.PodSpec{
-				AutomountServiceAccountToken: ptr.To(false),
-				SecurityContext:              &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(65532)), RunAsGroup: ptr.To(int64(65532)), FSGroup: ptr.To(int64(65532)), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
-				Containers: []corev1.Container{
-					container("source", config.SourceImage, []string{"--config=" + sourceDirectory + "/config.json", "--listen=127.0.0.1:9348", "--timeout=45s"}, []corev1.VolumeMount{mount("source-config", sourceDirectory), mount("server-tls", serverDirectory)}),
-					container("collector", config.CollectorImage, []string{"--config=" + collectorDirectory + "/collector.json"}, []corev1.VolumeMount{mount("collector-config", collectorDirectory), mount("client-tls", clientDirectory)}),
-				},
-				Volumes: []corev1.Volume{
-					secretVolume("source-config", secretName, "config.json", "assignment.json"),
-					secretVolume("collector-config", secretName, "collector.json"),
-					secretVolume("server-tls", config.ServerTLSSecret, "ca.crt", "tls.crt", "tls.key"),
-					secretVolume("client-tls", config.ClientTLSSecret, "ca.crt", "tls.crt", "tls.key"),
-				},
-			}},
-		}}
-	result := Resources{Name: name, Revision: revision}
-	for _, object := range []any{secret, deployment} {
-		converted, err := runtime.DefaultUnstructuredConverter.ToUnstructured(object)
-		if err != nil {
-			return Resources{}, errors.New("cannot encode hardware telemetry resources")
-		}
-		result.Objects = append(result.Objects, &unstructured.Unstructured{Object: converted})
+	stream := yamlv3.NewDecoder(bytes.NewReader(body))
+	var node yamlv3.Node
+	if stream.Decode(&node) != nil || stream.Decode(&yamlv3.Node{}) != io.EOF {
+		return nil, errInvalid
 	}
-	federation := federationConfig(config, assignment)
-	federation.SetName(name)
-	federation.SetNamespace(config.FederationNamespace)
-	labels := metadata(config.FederationNamespace, name).Labels
-	labels["telemetry.miloapis.com/resource-metrics-collector"] = "true"
-	federation.SetLabels(labels)
-	federation.SetAnnotations(metadata(config.FederationNamespace, name).Annotations)
-	result.Objects = append(result.Objects, federation)
+	converted, err := yaml.YAMLToJSONStrict(body)
+	if err != nil {
+		return nil, errInvalid
+	}
+	decoder := json.NewDecoder(bytes.NewReader(converted))
+	decoder.UseNumber()
+	var result map[string]any
+	if decoder.Decode(&result) != nil || result == nil {
+		return nil, errInvalid
+	}
 	return result, nil
 }
 
-func container(name, image string, args []string, mounts []corev1.VolumeMount) corev1.Container {
-	return corev1.Container{Name: name, Image: image, Args: args, VolumeMounts: mounts, ImagePullPolicy: corev1.PullIfNotPresent,
-		SecurityContext: &corev1.SecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(65532)), RunAsGroup: ptr.To(int64(65532)), AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}}
-}
-
-func mount(name, directory string) corev1.VolumeMount {
-	return corev1.VolumeMount{Name: name, MountPath: directory, ReadOnly: true}
-}
-
-func secretVolume(name, secretName string, keys ...string) corev1.Volume {
-	items := make([]corev1.KeyToPath, 0, len(keys))
-	for _, key := range keys {
-		items = append(items, corev1.KeyToPath{Key: key, Path: key})
+func cleanBaseline(source, collector map[string]any) bool {
+	for group, names := range map[string][]string{
+		"receivers": {receiverName}, "processors": {filterName, cleanupName},
+	} {
+		if values, ok := collector[group].(map[string]any); ok {
+			for _, name := range names {
+				if _, exists := values[name]; exists {
+					return false
+				}
+			}
+		}
 	}
-	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: secretName, DefaultMode: ptr.To(int32(0440)), Optional: ptr.To(false), Items: items}}}
+	if service, ok := collector["service"].(map[string]any); ok {
+		if pipelines, ok := service["pipelines"].(map[string]any); ok {
+			if _, exists := pipelines[pipelineName]; exists {
+				return false
+			}
+		}
+	}
+	if qualified, ok := source["qualified"].(map[string]any); ok {
+		for _, value := range qualified {
+			if target, ok := value.(map[string]any); ok {
+				if filename, ok := target["assignment_file"].(string); ok && strings.HasPrefix(filename, sourceDirectory+"/assignment-") {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func section(document map[string]any, key string) (map[string]any, bool) {
+	value, exists := document[key]
+	if !exists {
+		result := map[string]any{}
+		document[key] = result
+		return result, true
+	}
+	result, ok := value.(map[string]any)
+	return result, ok
+}
+
+func insert(document map[string]any, group, name string, value any) bool {
+	values, ok := section(document, group)
+	if !ok {
+		return false
+	}
+	if _, exists := values[name]; exists {
+		return false
+	}
+	values[name] = value
+	return true
+}
+
+func composeListener(source map[string]any, config Config) bool {
+	endpoint, _ := url.Parse(config.SourceURL)
+	wanted := map[string]any{
+		"listen":           net.JoinHostPort("0.0.0.0", endpoint.Port()),
+		"certificate_file": serverDirectory + "/tls.crt", "key_file": serverDirectory + "/tls.key",
+		"client_ca_file": serverDirectory + "/ca.crt", "client_uri_san": config.ClientURISAN,
+	}
+	if existing, exists := source["qualified_listener"]; exists {
+		listener, ok := existing.(map[string]any)
+		if !ok {
+			return false
+		}
+		for key, value := range wanted {
+			if key != "listen" && listener[key] != value {
+				return false
+			}
+		}
+		listen, ok := listener["listen"].(string)
+		host, port, err := net.SplitHostPort(listen)
+		return ok && err == nil && port == endpoint.Port() && (host == "" || net.ParseIP(host) != nil)
+	}
+	source["qualified_listener"] = wanted
+	return true
+}
+
+func safeFilename(name string) bool {
+	return name != "." && name != ".." && len(name) <= 253 && len(validation.IsConfigMapKey(name)) == 0
 }
 
 func validCredential(credential Credential) bool {
@@ -181,7 +295,7 @@ func validCredential(credential Credential) bool {
 }
 
 func validConfig(config Config) bool {
-	if len(validation.IsDNS1123Label(config.Namespace)) != 0 || len(validation.IsDNS1123Label(config.FederationNamespace)) != 0 || config.ControllerID == "" || len(validation.IsValidLabelValue(config.ControllerID)) != 0 || config.MaxSampleAgeSeconds < 1 || config.MaxSampleAgeSeconds > 600 {
+	if len(validation.IsDNS1123Label(config.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(config.GenerationName)) != 0 || config.ControllerID == "" || len(validation.IsValidLabelValue(config.ControllerID)) != 0 || config.MaxSampleAgeSeconds < 1 || config.MaxSampleAgeSeconds > 600 || !safeHost(config.ServerName) {
 		return false
 	}
 	for _, name := range []string{config.ServerTLSSecret, config.ClientTLSSecret} {
@@ -192,26 +306,16 @@ func validConfig(config Config) bool {
 	if config.ServerTLSSecret == config.ClientTLSSecret {
 		return false
 	}
-	for _, image := range []string{config.SourceImage, config.CollectorImage} {
-		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$`).MatchString(image) {
-			return false
-		}
-	}
-	for _, value := range []string{config.RemoteWriteURL, config.ClientURISAN} {
-		if strings.ContainsAny(value, "$\\\r\n\t %?#") {
-			return false
-		}
+	source, err := url.Parse(config.SourceURL)
+	if err != nil || source.Scheme != "https" || !safeURL(source) || source.Path != "" || source.Port() == "" {
+		return false
 	}
 	remote, err := url.Parse(config.RemoteWriteURL)
-	if err != nil || (remote.Scheme != "https" && remote.Scheme != "http") || !safeURL(remote) || remote.Path == "" {
+	if err != nil || (remote.Scheme != "https" && remote.Scheme != "http") || !safeURL(remote) || remote.Path == "" || strings.HasSuffix(remote.Path, "/v1/logs") || strings.HasSuffix(remote.Path, "/v1/metrics") {
 		return false
 	}
 	identity, err := url.Parse(config.ClientURISAN)
-	if err != nil || identity.Scheme == "" || !safeURL(identity) {
-		return false
-	}
-	host, port, err := net.SplitHostPort(config.FederationTarget)
-	return err == nil && safeHost(host) && safePort(port) && !strings.ContainsAny(config.FederationTarget, "$\\\r\n\t ")
+	return err == nil && identity.Scheme != "" && safeURL(identity)
 }
 
 func safeURL(endpoint *url.URL) bool {

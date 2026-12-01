@@ -4,27 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
 	"go.datum.net/fleet/internal/hardwareotelconfig"
 	"go.datum.net/fleet/internal/hardwarequalification"
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 func fixture() (Config, hardwarequalification.Assignment, Credential) {
 	return Config{
-			Namespace: "fleet-telemetry", FederationNamespace: "datum-system", ControllerID: "synthetic-controller",
-			SourceImage:     "example.invalid/source@sha256:" + strings.Repeat("0", 64),
-			CollectorImage:  "example.invalid/collector:0.164.0@sha256:" + strings.Repeat("1", 64),
-			ServerTLSSecret: "source-server-v1", ClientTLSSecret: "collector-client-v1", ServerName: "source.example.invalid",
-			ClientURISAN: "spiffe://telemetry.example.invalid/collector", RemoteWriteURL: "http://remote-write.example.invalid:8429/api/v1/write",
-			FederationTarget: "vmselect.example.invalid:8481", MaxSampleAgeSeconds: 60,
+			Namespace: "fleet-telemetry", ControllerID: "synthetic-controller", GenerationName: "shared-hardware",
+			SourceURL: "https://source.example.invalid:9349", ServerTLSSecret: "source-server-v1", ClientTLSSecret: "collector-client-v1", ServerName: "source.example.invalid",
+			ClientURISAN: "spiffe://telemetry.example.invalid/collector", RemoteWriteURL: "https://metrics.example.invalid/api/v1/write", MaxSampleAgeSeconds: 120,
 		}, hardwarequalification.Assignment{
 			Target: "asset-a", ProjectAuthority: "api.example.invalid", Project: "owner", ProjectUID: "project-1",
 			Namespace: "inventory", Device: "server-1", DeviceUID: "device-1", PhysicalID: "physical-1",
@@ -37,34 +29,30 @@ func fixture() (Config, hardwarequalification.Assignment, Credential) {
 		}, Credential{Username: "synthetic-reader", Password: "synthetic-not-a-secret", SPKISHA256: strings.Repeat("2", 64)}
 }
 
-func renderFixture(t *testing.T) (Resources, corev1.Secret, appsv1.Deployment) {
-	t.Helper()
-	config, assignment, credential := fixture()
-	result, err := Render(config, assignment, credential)
-	if err != nil {
-		t.Fatal(err)
+func baseline() Inputs {
+	return Inputs{
+		SourceConfig: []byte(`{"targets":{"raw":{"endpoint":"https://raw.example.invalid","username":"raw-reader","password":"synthetic-raw-password","read_only_qualified":true}}}`),
+		CollectorConfig: []byte(`{
+			"receivers":{"otlp/raw":{"protocols":{"http":{"endpoint":"127.0.0.1:14318"}}}},
+			"processors":{"batch/raw":{}},"exporters":{"debug/raw":{"verbosity":"basic"}},
+			"extensions":{"health_check":{"endpoint":"127.0.0.1:13133"}},
+			"service":{"extensions":["health_check"],"telemetry":{"metrics":{"level":"none"}},"pipelines":{
+				"metrics/raw":{"receivers":["otlp/raw"],"processors":["batch/raw"],"exporters":["debug/raw"]},
+				"logs/raw":{"receivers":["otlp/raw"],"exporters":["debug/raw"]}}}}`),
+		Files: map[string][]byte{"raw-ca.pem": []byte("synthetic-opaque-baseline-file")},
 	}
-	secret, deployment := typedObjects(t, result)
-	return result, secret, deployment
 }
 
-func typedObjects(t *testing.T, result Resources) (corev1.Secret, appsv1.Deployment) {
-	t.Helper()
-	if len(result.Objects) != 3 {
-		t.Fatal("expected exactly Secret, Deployment, VMScrapeConfig")
-	}
-	var secret corev1.Secret
-	var deployment appsv1.Deployment
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(result.Objects[0].Object, &secret); err != nil {
-		t.Fatal(err)
-	}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(result.Objects[1].Object, &deployment); err != nil {
-		t.Fatal(err)
-	}
-	return secret, deployment
+func twoTargets() []Target {
+	_, assignment, credential := fixture()
+	other := assignment
+	other.Target, other.DeviceUID, other.PhysicalID, other.Endpoint = "asset-b", "device-2", "physical-2", "https://bmc2.example.invalid"
+	other.Project, other.ProjectUID, other.Device = "other-owner", "project-2", "server-2"
+	other.SystemUUID = "22222222-2222-3333-4444-555555555555"
+	return []Target{{assignment, credential}, {other, credential}}
 }
 
-func document(t *testing.T, body []byte) map[string]any {
+func decode(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var result map[string]any
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -73,555 +61,360 @@ func document(t *testing.T, body []byte) map[string]any {
 	return result
 }
 
-func TestDeterministicConcurrentRendering(t *testing.T) {
-	config, assignment, credential := fixture()
-	want, err := Render(config, assignment, credential)
+func encode(t *testing.T, value any) []byte {
+	t.Helper()
+	body, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, _ := json.Marshal(assignment)
+	return body
+}
+
+func TestSharedComposition(t *testing.T) {
+	config, _, _ := fixture()
+	inputs, targets := baseline(), twoTargets()
+	result, err := Render(config, inputs, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Name != config.GenerationName || len(result.Revision) != 64 || len(result.Files) != 5 {
+		t.Fatal("unexpected generation contract")
+	}
+	source := decode(t, result.Files["config.json"])
+	before := decode(t, inputs.SourceConfig)
+	if !reflect.DeepEqual(before["targets"].(map[string]any)["raw"], source["targets"].(map[string]any)["raw"]) || !bytes.Equal(result.Files["raw-ca.pem"], inputs.Files["raw-ca.pem"]) {
+		t.Fatal("raw baseline changed")
+	}
+	collector := decode(t, result.Files["collector.json"])
+	base := decode(t, inputs.CollectorConfig)
+	for _, group := range []string{"receivers", "processors", "exporters", "extensions"} {
+		for name, value := range base[group].(map[string]any) {
+			if !reflect.DeepEqual(collector[group].(map[string]any)[name], value) {
+				t.Fatalf("baseline %s changed", group)
+			}
+		}
+	}
+	service, baseService := collector["service"].(map[string]any), base["service"].(map[string]any)
+	for _, name := range []string{"extensions", "telemetry"} {
+		if !reflect.DeepEqual(service[name], baseService[name]) {
+			t.Fatal("service baseline changed")
+		}
+	}
+	for name, pipeline := range baseService["pipelines"].(map[string]any) {
+		if !reflect.DeepEqual(service["pipelines"].(map[string]any)[name], pipeline) {
+			t.Fatal("unrelated pipeline changed")
+		}
+	}
+	jobs := collector["receivers"].(map[string]any)[receiverName].(map[string]any)["config"].(map[string]any)["scrape_configs"].([]any)
+	if len(jobs) != 2 || jobs[0].(map[string]any)["job_name"] == jobs[1].(map[string]any)["job_name"] {
+		t.Fatal("expected distinct jobs")
+	}
+	for index, target := range targets {
+		compiled, err := hardwareotelconfig.CompileAssignmentMTLS(target.Assignment, config.SourceURL, hardwareotelconfig.MTLS{
+			CAFile: clientDirectory + "/ca.crt", CertFile: clientDirectory + "/tls.crt", KeyFile: clientDirectory + "/tls.key", ServerName: config.ServerName,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := decode(t, compiled)["receivers"].(map[string]any)["prometheus/fleet_hardware_candidate"].(map[string]any)["config"].(map[string]any)["scrape_configs"].([]any)[0].(map[string]any)
+		actual := jobs[index].(map[string]any)
+		want["job_name"] = actual["job_name"]
+		if !reflect.DeepEqual(want, actual) {
+			t.Fatal("assignment compiler contract changed")
+		}
+		qualified := source["qualified"].(map[string]any)[target.Assignment.Target].(map[string]any)
+		filename := strings.TrimPrefix(qualified["assignment_file"].(string), sourceDirectory+"/")
+		if !safeFilename(filename) || !bytes.Equal(result.Files[filename], encode(t, target.Assignment)) {
+			t.Fatal("unsafe or mismatched assignment projection")
+		}
+	}
+	if bytes.Contains(result.Files["collector.json"], []byte("synthetic-not-a-secret")) || bytes.Contains(result.Files["collector.json"], []byte("synthetic-raw-password")) {
+		t.Fatal("BMC credentials leaked into Collector")
+	}
+}
+
+func TestDeterminismWithdrawalAndIsolation(t *testing.T) {
+	config, _, _ := fixture()
+	inputs, targets := baseline(), twoTargets()
+	original := encode(t, inputs)
+	want, err := Render(config, inputs, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var wait sync.WaitGroup
-	for index := 0; index < 24; index++ {
+	for index := 0; index < 16; index++ {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			got, err := Render(config, assignment, credential)
-			if err != nil || !reflect.DeepEqual(want, got) {
-				t.Error("render is not deterministic")
+			actual, err := Render(config, inputs, []Target{targets[1], targets[0]})
+			if err != nil || !reflect.DeepEqual(actual, want) {
+				t.Error("nondeterministic generation")
 			}
 		}()
 	}
 	wait.Wait()
-	after, _ := json.Marshal(assignment)
-	if !bytes.Equal(original, after) {
-		t.Fatal("assignment mutated")
+	if !bytes.Equal(original, encode(t, inputs)) {
+		t.Fatal("inputs mutated")
 	}
-	want.Objects[0].SetLabels(map[string]string{"changed": "true"})
-	again, err := Render(config, assignment, credential)
-	if err != nil || again.Objects[0].GetLabels()[controllerLabel] != config.ControllerID {
-		t.Fatal("render results share mutable state")
+	want.Files["raw-ca.pem"][0] = '!'
+	if !bytes.Equal(original, encode(t, inputs)) {
+		t.Fatal("aliased input bytes")
+	}
+	withdrawn, err := Render(config, inputs, nil)
+	if err != nil || len(withdrawn.Files) != 3 || withdrawn.Revision == want.Revision {
+		t.Fatal("withdrawal failed")
+	}
+	if !reflect.DeepEqual(decode(t, withdrawn.Files["config.json"]), decode(t, inputs.SourceConfig)) || !reflect.DeepEqual(decode(t, withdrawn.Files["collector.json"]), decode(t, inputs.CollectorConfig)) {
+		t.Fatal("withdrawal did not restore operator baseline")
+	}
+	single, err := Render(config, inputs, targets[1:])
+	if err != nil || len(single.Files) != 4 || bytes.Contains(single.Files["collector.json"], []byte(`"asset-a"`)) {
+		t.Fatal("removed target survived reconciliation")
 	}
 }
 
-func TestRevisionBindsEveryConfigAndCredentialField(t *testing.T) {
-	config, assignment, credential := fixture()
-	baseline, err := Render(config, assignment, credential)
+func TestRevisionBindsAllGenerationInputs(t *testing.T) {
+	config, _, _ := fixture()
+	initial, err := Render(config, baseline(), twoTargets())
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes := map[string]func(*Config, *hardwarequalification.Assignment, *Credential){
-		"Namespace": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.Namespace = "other" },
-		"FederationNamespace": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.FederationNamespace = "other"
-		},
-		"ControllerID": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ControllerID = "other"
-		},
-		"SourceImage": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.SourceImage = strings.Replace(config.SourceImage, "sha256:0", "sha256:2", 1)
-		},
-		"CollectorImage": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.CollectorImage = strings.Replace(config.CollectorImage, "sha256:1", "sha256:2", 1)
-		},
-		"ServerTLSSecret": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ServerTLSSecret = "server-v2"
-		},
-		"ClientTLSSecret": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ClientTLSSecret = "client-v2"
-		},
-		"ServerName": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ServerName = "other.example.invalid"
-		},
-		"ClientURISAN": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ClientURISAN += "/other"
-		},
-		"RemoteWriteURL": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.RemoteWriteURL += "/other"
-		},
-		"FederationTarget": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.FederationTarget = "other.example.invalid:8481"
-		},
-		"MaxSampleAgeSeconds": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.MaxSampleAgeSeconds++ },
-		"username": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.Username += "2"
-		},
-		"password": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.Password += "2"
-		},
-		"pin": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.SPKISHA256 = strings.Repeat("3", 64)
-		},
-		"assignment": func(_ *Config, assignment *hardwarequalification.Assignment, _ *Credential) { assignment.Target += "2" },
+	for _, change := range []func(*Config, *Inputs, []Target){
+		func(config *Config, _ *Inputs, _ []Target) { config.ClientTLSSecret = "client-v2" },
+		func(config *Config, _ *Inputs, _ []Target) { config.ServerTLSSecret = "server-v2" },
+		func(config *Config, _ *Inputs, _ []Target) { config.ControllerID = "other-controller" },
+		func(_ *Config, inputs *Inputs, _ []Target) { inputs.Files["raw-ca.pem"] = []byte("rotated") },
+		func(_ *Config, _ *Inputs, targets []Target) { targets[0].Credential.Password = "synthetic-rotated" },
+		func(_ *Config, _ *Inputs, targets []Target) { targets[0].Assignment.ProjectUID = "new-owner" },
+	} {
+		candidate, inputs, targets := config, baseline(), twoTargets()
+		change(&candidate, &inputs, targets)
+		changed, err := Render(candidate, inputs, targets)
+		if err != nil || changed.Revision == initial.Revision {
+			t.Fatal("generation inputs not bound", err)
+		}
 	}
-	configType := reflect.TypeOf(config)
-	for index := 0; index < configType.NumField(); index++ {
-		if changes[configType.Field(index).Name] == nil {
-			t.Fatal("Config field lacks revision test", configType.Field(index).Name)
+}
+
+func TestExistingRemoteWritePreservesOptions(t *testing.T) {
+	config, _, _ := fixture()
+	inputs := baseline()
+	first, err := Render(config, inputs, twoTargets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exporter := decode(t, first.Files["collector.json"])["exporters"].(map[string]any)[exporterName].(map[string]any)
+	exporter["auth"] = map[string]any{"authenticator": "basicauth/platform"}
+	exporter["tls"] = map[string]any{"ca_file": "/existing/platform-ca.pem"}
+	exporter["headers"] = map[string]any{"X-Tenant": "${env:PLATFORM_TENANT}"}
+	base := decode(t, inputs.CollectorConfig)
+	base["exporters"].(map[string]any)["prometheusremotewrite/platform"] = exporter
+	inputs.CollectorConfig = encode(t, base)
+	config.RemoteWriteExporter = "prometheusremotewrite/platform"
+	result, err := Render(config, inputs, twoTargets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := decode(t, result.Files["collector.json"])["exporters"].(map[string]any)[config.RemoteWriteExporter]
+	if !reflect.DeepEqual(exporter, actual) {
+		t.Fatal("existing exporter auth/TLS/options changed")
+	}
+	for _, key := range []string{"endpoint", "translation_strategy", "external_labels", "resource_to_telemetry_conversion", "namespace", "disable_scope_info", "target_info"} {
+		modified := decode(t, inputs.CollectorConfig)
+		modified["exporters"].(map[string]any)[config.RemoteWriteExporter].(map[string]any)[key] = "unsafe"
+		bad := inputs
+		bad.CollectorConfig = encode(t, modified)
+		if _, err := Render(config, bad, twoTargets()); err == nil {
+			t.Fatalf("accepted incompatible exporter %s", key)
+		}
+	}
+}
+
+func TestInvalidInputsFailWithoutSensitiveDetails(t *testing.T) {
+	changes := map[string]func(*Config, *Inputs, *[]Target){
+		"missing baseline": func(_ *Config, inputs *Inputs, _ *[]Target) { inputs.SourceConfig = nil },
+		"multiple documents": func(_ *Config, inputs *Inputs, _ *[]Target) {
+			inputs.SourceConfig = []byte("targets: {}\n---\ntargets: {}")
+		},
+		"duplicate key": func(_ *Config, inputs *Inputs, _ *[]Target) {
+			inputs.SourceConfig = []byte(`{"targets":{},"targets":{}}`)
+		},
+		"bad map": func(_ *Config, inputs *Inputs, _ *[]Target) { inputs.SourceConfig = []byte(`{"targets":[]}`) },
+		"raw collision": func(_ *Config, inputs *Inputs, _ *[]Target) {
+			inputs.SourceConfig = []byte(`{"targets":{"asset-a":{}}}`)
+		},
+		"qualified collision": func(_ *Config, inputs *Inputs, _ *[]Target) {
+			inputs.SourceConfig = []byte(`{"qualified":{"asset-a":{}}}`)
+		},
+		"file traversal":    func(_ *Config, inputs *Inputs, _ *[]Target) { inputs.Files["../escape"] = []byte("x") },
+		"reserved filename": func(_ *Config, inputs *Inputs, _ *[]Target) { inputs.Files["config.json"] = []byte("x") },
+		"previous files":    func(_ *Config, inputs *Inputs, _ *[]Target) { inputs.Files["assignment-old.json"] = []byte("x") },
+		"duplicate target": func(_ *Config, _ *Inputs, targets *[]Target) {
+			(*targets)[1].Assignment.Target = (*targets)[0].Assignment.Target
+		},
+		"duplicate identity": func(_ *Config, _ *Inputs, targets *[]Target) {
+			(*targets)[1].Assignment = (*targets)[0].Assignment
+			(*targets)[1].Assignment.Target = "new-target"
+		},
+		"duplicate endpoint": func(_ *Config, _ *Inputs, targets *[]Target) {
+			(*targets)[1].Assignment.Endpoint = (*targets)[0].Assignment.Endpoint
+		},
+		"duplicate physical": func(_ *Config, _ *Inputs, targets *[]Target) {
+			(*targets)[1].Assignment.PhysicalID = (*targets)[0].Assignment.PhysicalID
+		},
+		"password":         func(_ *Config, _ *Inputs, targets *[]Target) { (*targets)[0].Credential.Password = "" },
+		"pin":              func(_ *Config, _ *Inputs, targets *[]Target) { (*targets)[0].Credential.SPKISHA256 = "invalid" },
+		"source plaintext": func(config *Config, _ *Inputs, _ *[]Target) { config.SourceURL = "http://source.example.invalid:9349" },
+		"source path":      func(config *Config, _ *Inputs, _ *[]Target) { config.SourceURL += "/wrong" },
+		"remote logs": func(config *Config, _ *Inputs, _ *[]Target) {
+			config.RemoteWriteURL = "https://logs.example.invalid/v1/logs"
+		},
+		"remote interpolation": func(config *Config, _ *Inputs, _ *[]Target) { config.RemoteWriteURL = "https://${env:SECRET}/write" },
+		"missing exporter": func(config *Config, _ *Inputs, _ *[]Target) {
+			config.RemoteWriteExporter = "prometheusremotewrite/absent"
+		},
+		"same tls": func(config *Config, _ *Inputs, _ *[]Target) { config.ClientTLSSecret = config.ServerTLSSecret },
+		"listener conflict": func(_ *Config, inputs *Inputs, _ *[]Target) {
+			inputs.SourceConfig = []byte(`{"qualified_listener":{"listen":"0.0.0.0:9349","client_ca_file":"wrong"}}`)
+		},
+	}
+	for _, group := range []string{"receivers", "processors", "exporters", "service"} {
+		changes["malformed "+group] = func(_ *Config, inputs *Inputs, _ *[]Target) {
+			base := decode(t, inputs.CollectorConfig)
+			base[group] = "invalid"
+			inputs.CollectorConfig = encode(t, base)
 		}
 	}
 	for name, change := range changes {
 		t.Run(name, func(t *testing.T) {
-			config, assignment, credential := fixture()
-			change(&config, &assignment, &credential)
-			got, err := Render(config, assignment, credential)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Name != baseline.Name || got.Revision == baseline.Revision || got.Objects[0].GetName() == baseline.Objects[0].GetName() {
-				t.Fatal("change did not rotate generation while preserving worker identity")
-			}
-			_, deployment := typedObjects(t, got)
-			if deployment.Spec.Template.Annotations[revisionKey] != got.Revision {
-				t.Fatal("pod does not bind changed generation")
+			config, _, _ := fixture()
+			inputs, targets := baseline(), twoTargets()
+			change(&config, &inputs, &targets)
+			result, err := Render(config, inputs, targets)
+			if err == nil || err.Error() != "invalid hardware telemetry render input" || !reflect.DeepEqual(result, Resources{}) {
+				t.Fatal("invalid input returned output or unsafe error")
 			}
 		})
 	}
 }
 
-func TestWorkerIdentityScopes(t *testing.T) {
-	seen := map[string]bool{}
-	for _, field := range []string{"original", "authority", "projectUID", "deviceUID"} {
-		config, assignment, credential := fixture()
-		switch field {
-		case "authority":
-			assignment.ProjectAuthority = "other.example.invalid"
-		case "projectUID":
-			assignment.ProjectUID = "other-project"
-		case "deviceUID":
-			assignment.DeviceUID = "other-device"
-		}
-		result, err := Render(config, assignment, credential)
-		if err != nil || seen[result.Name] {
-			t.Fatal("identity scope collision", field, err)
-		}
-		seen[result.Name] = true
-	}
-	config, assignment, credential := fixture()
-	baseline, _ := Render(config, assignment, credential)
-	assignment.Project, assignment.Device = "renamed-owner", "renamed-device"
-	result, err := Render(config, assignment, credential)
-	if err != nil || result.Name != baseline.Name || result.Revision == baseline.Revision {
-		t.Fatal("display names must rotate generation, not worker identity")
-	}
-}
-
-func TestKubernetesSecurityAndGenerationStructure(t *testing.T) {
-	result, secret, deployment := renderFixture(t)
-	config, _, credential := fixture()
-	if secret.Immutable == nil || !*secret.Immutable || secret.Type != corev1.SecretTypeOpaque || len(secret.Data) != 3 || len(secret.StringData) != 0 || secret.Name != result.Name+"-"+result.Revision {
-		t.Fatal("configuration must be one immutable complete generation Secret")
-	}
-	if len(validation.IsDNS1123Subdomain(secret.Name)) != 0 || len(validation.IsDNS1123Label(result.Name)) != 0 || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(result.Revision) {
-		t.Fatal("invalid generated identity")
-	}
-	for index, kind := range []string{"Secret", "Deployment", "VMScrapeConfig"} {
-		object := result.Objects[index]
-		if object.GetKind() != kind || object.GetLabels()[controllerLabel] != config.ControllerID || object.GetLabels()[workerLabel] != result.Name || object.GetAnnotations()[revisionKey] != result.Revision {
-			t.Fatal("unowned or incorrectly typed resource", kind)
-		}
-		expectedNamespace := config.Namespace
-		if kind == "VMScrapeConfig" {
-			expectedNamespace = config.FederationNamespace
-		}
-		if object.GetNamespace() != expectedNamespace {
-			t.Fatal("wrong namespace", kind)
-		}
-		if !reflect.DeepEqual(object, object.DeepCopy()) {
-			t.Fatal("invalid unstructured JSON representation")
-		}
-	}
-	if deployment.APIVersion != "apps/v1" || secret.APIVersion != "v1" || result.Objects[2].GetAPIVersion() != "operator.victoriametrics.com/v1beta1" {
-		t.Fatal("wrong Kubernetes API versions")
-	}
-	if *deployment.Spec.Replicas != 1 || deployment.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || !reflect.DeepEqual(deployment.Spec.Selector.MatchLabels, deployment.Spec.Template.Labels) || len(deployment.Spec.Selector.MatchLabels) != 2 {
-		t.Fatal("worker must be an exclusively selected Recreate singleton")
-	}
-	pod := deployment.Spec.Template.Spec
-	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken || pod.HostNetwork || pod.HostPID || pod.HostIPC || len(pod.InitContainers) != 0 || len(pod.Containers) != 2 {
-		t.Fatal("unexpected pod privilege or service account credential")
-	}
-	security := pod.SecurityContext
-	if !*security.RunAsNonRoot || *security.RunAsUser != 65532 || *security.RunAsGroup != 65532 || *security.FSGroup != 65532 || security.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
-		t.Fatal("missing pod security context")
-	}
-	wantKeys := map[string][]string{"source-config": {"config.json", "assignment.json"}, "collector-config": {"collector.json"}, "server-tls": {"ca.crt", "tls.crt", "tls.key"}, "client-tls": {"ca.crt", "tls.crt", "tls.key"}}
-	if len(pod.Volumes) != len(wantKeys) {
-		t.Fatal("unexpected volumes")
-	}
-	for _, volume := range pod.Volumes {
-		if volume.Secret == nil || *volume.Secret.DefaultMode != 0440 || *volume.Secret.Optional {
-			t.Fatal("only restricted mandatory Secret projections allowed")
-		}
-		wantName := secret.Name
-		if volume.Name == "server-tls" {
-			wantName = config.ServerTLSSecret
-		}
-		if volume.Name == "client-tls" {
-			wantName = config.ClientTLSSecret
-		}
-		if volume.Secret.SecretName != wantName {
-			t.Fatal("mixed generation or TLS identity")
-		}
-		var keys []string
-		for _, item := range volume.Secret.Items {
-			if item.Key != item.Path || strings.Contains(item.Path, "/") {
-				t.Fatal("unexpected projection path")
-			}
-			keys = append(keys, item.Key)
-		}
-		if !reflect.DeepEqual(keys, wantKeys[volume.Name]) {
-			t.Fatal("incomplete generation or excessive TLS key projection")
-		}
-	}
-	for index, container := range pod.Containers {
-		security := container.SecurityContext
-		if !*security.RunAsNonRoot || *security.RunAsUser != 65532 || *security.RunAsGroup != 65532 || *security.AllowPrivilegeEscalation || !*security.ReadOnlyRootFilesystem || !reflect.DeepEqual(security.Capabilities.Drop, []corev1.Capability{"ALL"}) || security.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
-			t.Fatal("missing container isolation")
-		}
-		if len(container.Env) != 0 || len(container.EnvFrom) != 0 || len(container.Ports) != 0 || len(container.VolumeMounts) != 2 || len(container.Command) != 0 {
-			t.Fatal("unexpected credential, port, mount, or entrypoint override")
-		}
-		for _, mount := range container.VolumeMounts {
-			if !mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" {
-				t.Fatal("configuration must use complete read-only directory projections")
-			}
-		}
-		if index == 0 {
-			if container.Image != config.SourceImage || !reflect.DeepEqual(container.Args, []string{"--config=/run/telemetry/config.json", "--listen=127.0.0.1:9348", "--timeout=45s"}) || container.VolumeMounts[1].Name != "server-tls" {
-				t.Fatal("wrong source invocation")
-			}
-		} else if container.Image != config.CollectorImage || !reflect.DeepEqual(container.Args, []string{"--config=/run/collector/collector.json"}) || container.VolumeMounts[1].Name != "client-tls" {
-			t.Fatal("wrong Collector invocation")
-		}
-	}
-	public, _ := json.Marshal(result.Objects[1:])
-	if bytes.Contains(public, []byte(credential.Password)) || bytes.Contains(public, []byte(credential.Username)) {
-		t.Fatal("credentials escaped their Secret")
-	}
-	for _, forbidden := range []string{"ca.key", "kubeconfig", "signing", "serviceAccountToken", "ConfigMap", "OpenTelemetryCollector"} {
-		if bytes.Contains(public, []byte(forbidden)) {
-			t.Fatal("unexpected secret or resource dependency", forbidden)
-		}
-	}
-}
-
-func TestSourceSchemaAndOpaqueCredentialEncoding(t *testing.T) {
-	config, assignment, credential := fixture()
-	credential.Username = "synthetic-\"reader\\${USER}\n雪"
-	credential.Password = "synthetic-\"password\\${env:SECRET}\n\x00雪"
-	result, err := Render(config, assignment, credential)
+func TestRenderedOutputCannotBecomeBaseline(t *testing.T) {
+	config, _, _ := fixture()
+	result, err := Render(config, baseline(), twoTargets())
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, _ := typedObjects(t, result)
-	type target struct {
-		Endpoint          string `json:"endpoint"`
-		Username          string `json:"username"`
-		Password          string `json:"password"`
-		SPKISHA256        string `json:"spki_sha256"`
-		ReadOnlyQualified bool   `json:"read_only_qualified"`
-		SystemPath        string `json:"system_path"`
-		ChassisPath       string `json:"chassis_path"`
-	}
-	var source struct {
-		Targets   map[string]target `json:"targets"`
-		Qualified map[string]struct {
-			AssignmentFile      string `json:"assignment_file"`
-			MaxSampleAgeSeconds int    `json:"max_sample_age_seconds"`
-		} `json:"qualified"`
-		Listener struct {
-			Listen          string `json:"listen"`
-			CertificateFile string `json:"certificate_file"`
-			KeyFile         string `json:"key_file"`
-			ClientCAFile    string `json:"client_ca_file"`
-			ClientURISAN    string `json:"client_uri_san"`
-		} `json:"qualified_listener"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(secret.Data["config.json"]))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&source); err != nil {
-		t.Fatal(err)
-	}
-	got := source.Targets[assignment.Target]
-	if len(source.Targets) != 1 || len(source.Qualified) != 1 || got.Username != credential.Username || got.Password != credential.Password || got.SPKISHA256 != credential.SPKISHA256 || !got.ReadOnlyQualified || got.Endpoint != assignment.Endpoint || got.SystemPath != assignment.SystemPath || got.ChassisPath != assignment.ChassisPath {
-		t.Fatal("source schema or opaque credentials changed")
-	}
-	qualified := source.Qualified[assignment.Target]
-	if qualified.AssignmentFile != "/run/telemetry/assignment.json" || qualified.MaxSampleAgeSeconds != config.MaxSampleAgeSeconds {
-		t.Fatal("wrong qualified source assignment")
-	}
-	if source.Listener.Listen != "127.0.0.1:9349" || source.Listener.CertificateFile != "/run/telemetry-server/tls.crt" || source.Listener.KeyFile != "/run/telemetry-server/tls.key" || source.Listener.ClientCAFile != "/run/telemetry-server/ca.crt" || source.Listener.ClientURISAN != config.ClientURISAN {
-		t.Fatal("incorrect mTLS listener schema")
-	}
-	var decoded hardwarequalification.Assignment
-	if json.Unmarshal(secret.Data["assignment.json"], &decoded) != nil || !reflect.DeepEqual(decoded, assignment) {
-		t.Fatal("assignment must be exact, including raw temperature context")
-	}
-	if bytes.Contains(secret.Data["collector.json"], []byte("synthetic-")) {
-		t.Fatal("Collector configuration contains BMC credentials")
+	for _, inputs := range []Inputs{
+		{SourceConfig: result.Files["config.json"], CollectorConfig: baseline().CollectorConfig},
+		{SourceConfig: baseline().SourceConfig, CollectorConfig: result.Files["collector.json"]},
+	} {
+		if _, err := Render(config, inputs, nil); err == nil {
+			t.Fatal("prior generated output accepted as immutable baseline")
+		}
 	}
 }
 
-func TestCompilerCompositionAndTemperatureNormalization(t *testing.T) {
-	config, assignment, _ := fixture()
-	_, secret, _ := renderFixture(t)
-	expected, err := hardwareotelconfig.CompileAssignmentMTLS(assignment, "https://127.0.0.1:9349", hardwareotelconfig.MTLS{CAFile: "/run/telemetry-client/ca.crt", CertFile: "/run/telemetry-client/tls.crt", KeyFile: "/run/telemetry-client/tls.key", ServerName: config.ServerName})
-	if err != nil {
-		t.Fatal(err)
-	}
-	collector := document(t, secret.Data["collector.json"])
-	if !reflect.DeepEqual(collector["receivers"], document(t, expected)["receivers"]) {
-		t.Fatal("receiver differs from exact assignment mTLS compiler")
-	}
-	receiver := collector["receivers"].(map[string]any)["prometheus/fleet_hardware_candidate"].(map[string]any)
-	job := receiver["config"].(map[string]any)["scrape_configs"].([]any)[0].(map[string]any)
-	if job["scheme"] != "https" || job["metrics_path"] != "/scrape/qualified" || job["follow_redirects"] != false || job["honor_timestamps"] != true || job["honor_labels"] != false {
-		t.Fatal("unsafe receiver")
-	}
-	params := job["params"].(map[string]any)
-	if params["revision"].([]any)[0] != assignment.Revision() || params["target"].([]any)[0] != assignment.Target {
-		t.Fatal("assignment generation mismatch")
-	}
-	if target := job["static_configs"].([]any)[0].(map[string]any)["targets"].([]any)[0]; target != "127.0.0.1:9349" {
-		t.Fatal("receiver not loopback")
-	}
-	rules := job["metric_relabel_configs"].([]any)
-	labels := map[string]string{"__name__": hardwarequalification.TemperatureFamily, "id": "temp-1", "name": "Inlet", "units": "celsius", "context": "cpu", "hostname": "untrusted", "rack": "untrusted", "component": "999", "project_uid": "untrusted"}
-	got := applyRelabel(t, rules, labels, "source_labels", "target_label")
-	if len(got) != 8 || got["component"] != "3" || got["__name__"] != "datum_fleet_device_hardware_temperature_celsius" || got["project_uid"] != assignment.ProjectUID || got["hostname"] != "" || got["rack"] != "" {
-		t.Fatal("temperature normalization or seven-label boundary failed", got)
-	}
-	labels["context"] = "CPU"
-	if applyRelabel(t, rules, labels, "source_labels", "target_label") != nil {
-		t.Fatal("raw case accepted instead of exact upstream emission")
-	}
-	if len(collector) != 4 {
-		t.Fatal("unexpected stock Collector configuration sections")
-	}
-	exporter := collector["exporters"].(map[string]any)["prometheusremotewrite"].(map[string]any)
-	if exporter["endpoint"] != config.RemoteWriteURL || exporter["translation_strategy"] != "UnderscoreEscapingWithoutSuffixes" || exporter["disable_scope_info"] != true || exporter["send_metadata"] != false || exporter["timeout"] != "2s" {
-		t.Fatal("remote-write behavior differs from proven staging runtime")
-	}
-	for _, disabled := range []string{"target_info", "resource_to_telemetry_conversion", "remote_write_queue", "retry_on_failure"} {
-		if exporter[disabled].(map[string]any)["enabled"] != false {
-			t.Fatal("unexpected exporter behavior", disabled)
-		}
-	}
-	processors := collector["processors"].(map[string]any)
-	if len(processors) != 2 || processors["filter/output"].(map[string]any)["error_mode"] != "propagate" || processors["transform/cleanup"].(map[string]any)["error_mode"] != "propagate" {
-		t.Fatal("processing must fail closed")
-	}
-	conditions := processors["filter/output"].(map[string]any)["metric_conditions"].([]any)
-	if !reflect.DeepEqual(conditions, []any{`metric.name != "datum_fleet_device_hardware_fan_speed_rpm" and metric.name != "datum_fleet_device_hardware_temperature_celsius"`, `metric.name == "datum_fleet_device_hardware_fan_speed_rpm" and datapoint.value_double < 0`, `datapoint.value_double != datapoint.value_double`, `datapoint.value_double == Double("+Inf") or datapoint.value_double == Double("-Inf")`}) {
-		t.Fatal("missing two-family/nonfinite/negative-fan filters")
-	}
-	if !reflect.DeepEqual(processors["transform/cleanup"].(map[string]any)["metric_statements"], []any{`keep_keys(resource.attributes, [])`, `keep_keys(scope.attributes, [])`, `set(scope.name, "")`, `set(scope.version, "")`}) {
-		t.Fatal("missing resource/scope cleanup")
-	}
-	service := collector["service"].(map[string]any)
-	if service["telemetry"].(map[string]any)["metrics"].(map[string]any)["level"] != "none" {
-		t.Fatal("unexpected telemetry listener")
-	}
-	pipeline := service["pipelines"].(map[string]any)["metrics"].(map[string]any)
-	if !reflect.DeepEqual(pipeline["receivers"], []any{"prometheus/fleet_hardware_candidate"}) || !reflect.DeepEqual(pipeline["processors"], []any{"filter/output", "transform/cleanup"}) || !reflect.DeepEqual(pipeline["exporters"], []any{"prometheusremotewrite"}) {
-		t.Fatal("incorrect pipeline wiring")
-	}
-}
-
-func applyRelabel(t *testing.T, rules []any, incoming map[string]string, sourceKey, targetKey string) map[string]string {
-	t.Helper()
-	labels := map[string]string{}
-	for key, value := range incoming {
-		labels[key] = value
-	}
-	for _, item := range rules {
-		rule := item.(map[string]any)
-		pattern, _ := rule["regex"].(string)
-		if pattern == "" {
-			pattern = "(.*)"
-		}
-		expression := regexp.MustCompile("^(?:" + pattern + ")$")
-		var values []string
-		if sources, ok := rule[sourceKey].([]any); ok {
-			for _, source := range sources {
-				values = append(values, labels[source.(string)])
-			}
-		}
-		input := strings.Join(values, ";")
-		switch rule["action"] {
-		case "keep":
-			if !expression.MatchString(input) {
-				return nil
-			}
-		case "replace":
-			if expression.MatchString(input) {
-				labels[rule[targetKey].(string)] = expression.ReplaceAllString(input, rule["replacement"].(string))
-			}
-		case "labelkeep", "labeldrop":
-			for key := range labels {
-				if expression.MatchString(key) == (rule["action"] == "labeldrop") {
-					delete(labels, key)
+func TestOwnedComponentCollisions(t *testing.T) {
+	config, _, _ := fixture()
+	for group, names := range map[string][]string{
+		"receivers": {receiverName}, "processors": {filterName, cleanupName}, "exporters": {exporterName}, "pipelines": {pipelineName},
+	} {
+		for _, name := range names {
+			t.Run(name, func(t *testing.T) {
+				inputs := baseline()
+				base := decode(t, inputs.CollectorConfig)
+				if group == "pipelines" {
+					base["service"].(map[string]any)[group].(map[string]any)[name] = map[string]any{}
+				} else {
+					base[group].(map[string]any)[name] = map[string]any{}
 				}
-			}
-		default:
-			t.Fatal("unexpected relabel action")
+				inputs.CollectorConfig = encode(t, base)
+				if _, err := Render(config, inputs, twoTargets()); err == nil {
+					t.Fatal("owned name collision accepted")
+				}
+			})
 		}
 	}
-	return labels
 }
 
-func TestFederationNarrowSelectionAndEscaping(t *testing.T) {
-	config, assignment, credential := fixture()
-	assignment.Project, assignment.ProjectUID, assignment.ProjectAuthority = "owner.one", "project.1", "api.example.invalid:6443"
-	assignment.Device, assignment.DeviceUID = "server.one", "device.1"
-	result, err := Render(config, assignment, credential)
+func TestExistingQualifiedListenerAndAssignmentPreserved(t *testing.T) {
+	config, _, _ := fixture()
+	inputs := baseline()
+	base := decode(t, inputs.SourceConfig)
+	listener := map[string]any{
+		"listen": "127.0.0.1:9349", "certificate_file": serverDirectory + "/tls.crt", "key_file": serverDirectory + "/tls.key",
+		"client_ca_file": serverDirectory + "/ca.crt", "client_uri_san": config.ClientURISAN,
+	}
+	qualified := map[string]any{"assignment_file": sourceDirectory + "/fixed.json", "max_sample_age_seconds": 60}
+	base["qualified_listener"], base["qualified"] = listener, map[string]any{"raw": qualified}
+	inputs.Files["fixed.json"] = []byte(`{"synthetic":"baseline assignment"}`)
+	inputs.SourceConfig = encode(t, base)
+	for _, targets := range [][]Target{twoTargets(), nil} {
+		result, err := Render(config, inputs, targets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := decode(t, result.Files["config.json"])
+		if !bytes.Equal(encode(t, source["qualified_listener"]), encode(t, listener)) || !bytes.Equal(encode(t, source["qualified"].(map[string]any)["raw"]), encode(t, qualified)) || !bytes.Equal(result.Files["fixed.json"], inputs.Files["fixed.json"]) {
+			t.Fatal("fixed baseline qualified path changed")
+		}
+	}
+}
+
+func TestSourceBoundsAndEscaping(t *testing.T) {
+	config, _, _ := fixture()
+	inputs := baseline()
+	base := decode(t, inputs.SourceConfig)
+	for index := 0; index < 256; index++ {
+		base["targets"].(map[string]any)[strings.Repeat("x", index+1)] = map[string]any{}
+	}
+	inputs.SourceConfig = encode(t, base)
+	if _, err := Render(config, inputs, nil); err == nil {
+		t.Fatal("exporter target limit not enforced")
+	}
+	targets := twoTargets()
+	targets[0].Credential.Password = strings.Repeat("\x00", maxBytes/2)
+	if _, err := Render(config, baseline(), targets); err == nil {
+		t.Fatal("credential escaping bypassed output bound")
+	}
+	targets = twoTargets()
+	targets[1].Assignment.SystemUUID = targets[0].Assignment.SystemUUID
+	if _, err := Render(config, baseline(), targets); err == nil {
+		t.Fatal("duplicate system accepted")
+	}
+}
+
+func TestAggregateSizeAndYAML(t *testing.T) {
+	config, _, _ := fixture()
+	inputs := Inputs{SourceConfig: []byte("targets:\n  raw:\n    endpoint: https://raw.example.invalid\n    username: synthetic\n    password: synthetic\n    read_only_qualified: true\n"), CollectorConfig: []byte("{}"), Files: map[string][]byte{}}
+	result, err := Render(config, inputs, twoTargets())
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := result.Objects[2].Object["spec"].(map[string]any)
-	if spec["path"] != "/select/0/prometheus/federate" || spec["honorLabels"] != false || spec["honorTimestamps"] != true || spec["scrapeInterval"] != "30s" || spec["scrapeTimeout"] != "25s" {
-		t.Fatal("wrong federation API structure")
-	}
-	selector := spec["params"].(map[string]any)["match[]"].([]any)
-	want := `{__name__=~"datum_fleet_device_hardware_(temperature_celsius|fan_speed_rpm)",resourcemanager_datumapis_com_project_name="owner.one",project_uid="project.1",project_authority="api.example.invalid:6443",visibility="inventory_owner",device="server.one",device_uid="device.1"}`
-	if !reflect.DeepEqual(selector, []any{want}) {
-		t.Fatal("non-exact federation match[]", selector)
-	}
-	if spec["staticConfigs"].([]any)[0].(map[string]any)["targets"].([]any)[0] != config.FederationTarget {
-		t.Fatal("incorrect federation target")
-	}
-	rules := spec["metricRelabelConfigs"].([]any)
-	input := map[string]string{"__name__": "datum_fleet_device_hardware_temperature_celsius", "resourcemanager_datumapis_com_project_name": assignment.Project, "project_uid": assignment.ProjectUID, "project_authority": assignment.ProjectAuthority, "visibility": "inventory_owner", "device": assignment.Device, "device_uid": assignment.DeviceUID, "component": "3", "job": "extra", "rack": "untrusted", "hostname": "untrusted"}
-	if got := applyRelabel(t, rules, input, "sourceLabels", "targetLabel"); len(got) != 8 || got["component"] != "3" || got["hostname"] != "" || got["rack"] != "" {
-		t.Fatal("federation label boundary failed", got)
-	}
-	for key, value := range map[string]string{"__name__": "datum_fleet_device_hardware_power_watts", "resourcemanager_datumapis_com_project_name": "ownerXone", "project_uid": "projectX1", "project_authority": "apiXexample.invalid:6443", "visibility": "other", "device": "serverXone", "device_uid": "deviceX1", "component": "3evil"} {
-		old := input[key]
-		input[key] = value
-		if applyRelabel(t, rules, input, "sourceLabels", "targetLabel") != nil {
-			t.Fatal("federation accepted mismatched identity", key)
-		}
-		input[key] = old
-	}
-}
-
-func TestUnsafeInputsRejectedWithoutSensitiveErrors(t *testing.T) {
-	changes := map[string]func(*Config, *hardwarequalification.Assignment, *Credential){
-		"namespace path": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.Namespace = "../other"
-		},
-		"federation namespace": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.FederationNamespace = ""
-		},
-		"empty controller": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.ControllerID = "" },
-		"label injection": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ControllerID = "bad/value"
-		},
-		"source digest": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.SourceImage = "example.invalid/source:latest"
-		},
-		"collector digest": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.CollectorImage = "example.invalid/collector@sha256:abc"
-		},
-		"secret path": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ServerTLSSecret = "../tls"
-		},
-		"shared TLS identity": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ServerTLSSecret = config.ClientTLSSecret
-		},
-		"client secret":     func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.ClientTLSSecret = "" },
-		"empty server name": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.ServerName = "" },
-		"server name path": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.ServerName = "example.invalid/path"
-		},
-		"max age low": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.MaxSampleAgeSeconds = 0
-		},
-		"max age high": func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.MaxSampleAgeSeconds = 601
-		},
-		"empty username": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) { credential.Username = "" },
-		"username colon": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.Username = "synthetic:invalid"
-		},
-		"empty password": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) { credential.Password = "" },
-		"invalid utf8": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.Password = string([]byte{255})
-		},
-		"bad pin": func(_ *Config, _ *hardwarequalification.Assignment, credential *Credential) {
-			credential.SPKISHA256 = "not-a-pin"
-		},
-		"assignment path": func(_ *Config, assignment *hardwarequalification.Assignment, _ *Credential) {
-			assignment.SystemPath = "/redfish/v1/../secret"
-		},
-		"assignment identity injection": func(_ *Config, assignment *hardwarequalification.Assignment, _ *Credential) {
-			assignment.ProjectAuthority = "bad\"} or vector(1)"
-		},
-		"assignment endpoint": func(_ *Config, assignment *hardwarequalification.Assignment, _ *Credential) {
-			assignment.Endpoint = "http://bmc.example.invalid"
-		},
-		"collector interpolation": func(_ *Config, assignment *hardwarequalification.Assignment, _ *Credential) {
-			assignment.Sensors[0].Name = "${env:SECRET}"
-		},
-	}
-	for _, remote := range []string{"file:///tmp/config", "https://user:password@example.invalid/write", "http://example.invalid:0/write", "http://example.invalid:65536/write", "http://example.invalid:/write", "http://example.invalid/write?", "http://example.invalid/write?token=value", "http://example.invalid/write#fragment", "http://example.invalid/write#", "http://example.invalid/../write", "http://example.invalid//write", "http://example.invalid/%2e/write", "http://example.invalid/${env:SECRET}", "http://example.invalid"} {
-		changes["remote "+remote] = func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.RemoteWriteURL = remote
-		}
-	}
-	for _, target := range []string{"https://example.invalid:8481", "example.invalid", "example.invalid:0", "user@example.invalid:8481", "example.invalid:8481/path", "${env:HOST}:8481"} {
-		changes["federation "+target] = func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) {
-			config.FederationTarget = target
-		}
-	}
-	for _, uri := range []string{"relative", "spiffe://user@example.invalid/client", "spiffe://example.invalid/client?", "spiffe://example.invalid/../client", "spiffe://example.invalid/client#fragment", "spiffe://example.invalid/client#"} {
-		changes["client URI "+uri] = func(config *Config, _ *hardwarequalification.Assignment, _ *Credential) { config.ClientURISAN = uri }
-	}
-	for name, change := range changes {
-		t.Run(name, func(t *testing.T) {
-			config, assignment, credential := fixture()
-			change(&config, &assignment, &credential)
-			result, err := Render(config, assignment, credential)
-			if err == nil || !reflect.DeepEqual(result, Resources{}) {
-				t.Fatal("unsafe input produced resources")
-			}
-			if err.Error() != "invalid hardware telemetry render input" {
-				t.Fatal("error could expose sensitive inputs")
-			}
-		})
-	}
-}
-
-func TestExactSecretByteLimit(t *testing.T) {
-	config, assignment, credential := fixture()
-	result, err := Render(config, assignment, credential)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secret, _ := typedObjects(t, result)
 	used := 0
-	for _, body := range secret.Data {
+	for _, body := range result.Files {
 		used += len(body)
 	}
-	credential.Password += strings.Repeat("x", corev1.MaxSecretSize-used)
-	result, err = Render(config, assignment, credential)
-	if err != nil {
-		t.Fatal("exact Secret data limit rejected", err)
+	inputs.Files["padding"] = bytes.Repeat([]byte("x"), maxBytes-used)
+	if _, err := Render(config, inputs, twoTargets()); err != nil {
+		t.Fatal("exact size rejected", err)
 	}
-	secret, _ = typedObjects(t, result)
-	used = 0
-	for _, body := range secret.Data {
-		used += len(body)
+	inputs.Files["padding"] = append(inputs.Files["padding"], 'x')
+	if _, err := Render(config, inputs, twoTargets()); err == nil {
+		t.Fatal("oversize generation accepted")
 	}
-	if used != corev1.MaxSecretSize || len(secret.Data["config.json"]) > 1<<20 || len(secret.Data["assignment.json"]) > 2<<20 {
-		t.Fatal("incorrect source or Kubernetes byte limits")
-	}
-	credential.Password += "x"
-	if result, err := Render(config, assignment, credential); err == nil || len(result.Objects) != 0 {
-		t.Fatal("oversized Secret accepted")
-	}
-	credential.Password = strings.Repeat("\x00", corev1.MaxSecretSize/2)
-	if _, err := Render(config, assignment, credential); err == nil {
-		t.Fatal("JSON expansion bypassed byte bounds")
+}
+
+func TestRequiresNonemptyRawBaseline(t *testing.T) {
+	config, _, _ := fixture()
+	for _, source := range []string{`{}`, `{"targets":{}}`, `{"targets":null}`} {
+		for _, targets := range [][]Target{nil, twoTargets()} {
+			inputs := baseline()
+			inputs.SourceConfig = []byte(source)
+			result, err := Render(config, inputs, targets)
+			if err != errInvalid || !reflect.DeepEqual(result, Resources{}) {
+				t.Fatal("baseline without raw targets accepted for withdrawal or qualified-only site")
+			}
+		}
 	}
 }

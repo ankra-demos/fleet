@@ -27,19 +27,17 @@ rules:
     verbs: [get, update]
   - apiGroups: ['']
     resources: [secrets]
-    verbs: [get, list, create, delete]
+    verbs: [get, list, create]
   - apiGroups: ['']
     resources: [configmaps]
-    verbs: [get, list, create, update, delete]
+    verbs: [get, list, create, update]
   - apiGroups: ['']
     resources: [pods]
     verbs: [list]
   - apiGroups: [apps]
     resources: [deployments]
-    verbs: [get, list, create, delete]
-  - apiGroups: [operator.victoriametrics.com]
-    resources: [vmscrapeconfigs]
-    verbs: [get, list, create, delete]
+    resourceNames: [hardware-source, hardware-collector]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -69,18 +67,18 @@ data:
       "refreshIntervalSeconds": 3600,
       "discoveryTimeoutSeconds": 60,
       "maxTargets": 100,
+      "baselineSecret": "hardware-telemetry-raw-baseline-v1",
+      "sourceDeployment": {"name": "hardware-source", "volume": "telemetry-generation"},
+      "collectorDeployment": {"name": "hardware-collector", "volume": "telemetry-generation"},
       "render": {
         "Namespace": "fleet-hardware-telemetry",
-        "FederationNamespace": "fleet-hardware-telemetry",
         "ControllerID": "hardware-primary",
-        "SourceImage": "ghcr.io/datum-cloud/fleet-hardware-telemetry@sha256:REPLACE_WITH_VERIFIED_DIGEST",
-        "CollectorImage": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+        "SourceURL": "https://hardware-source.fleet-hardware-telemetry.svc:9349",
         "ServerTLSSecret": "hardware-source-tls",
         "ClientTLSSecret": "hardware-collector-tls",
         "ServerName": "hardware-source.example.test",
         "ClientURISAN": "spiffe://example.test/hardware-collector",
         "RemoteWriteURL": "http://vminsert.metrics.svc:8480/insert/0/prometheus/api/v1/write",
-        "FederationTarget": "vmselect.metrics.svc:8481",
         "MaxSampleAgeSeconds": 120
       }
     }
@@ -112,6 +110,7 @@ spec:
         - name: controller
           image: ghcr.io/datum-cloud/fleet-hardware-telemetry-controller:REPLACE_WITH_RELEASE
           args:
+            - --active
             - --config=/etc/controller/controller.json
             - --root-kubeconfig=/etc/project-reader/kubeconfig
           resources:

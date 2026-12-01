@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="710" viewBox="0 0 960 710" role="img" aria-labelledby="title description">
   <title id="title">Device changes update shared telemetry configuration</title>
-  <desc id="description">Proposed lifecycle. Registration or changes trigger prerequisite resolution and bounded sensor discovery, then generation and coordinated application of site configuration. Missing inputs remain pending. Retirement or deletion removes the target and active routing through the same apply path. Failed inventory reads are retried, not treated as deletion. Current exporter input changes require restart and may interrupt other targets.</desc>
+  <desc id="description">Proposed lifecycle. Registration or changes trigger prerequisite resolution and bounded sensor discovery, then generation and coordinated application of exporter and Collector configuration. The Collector performs attribution from Fleet identity mappings. Missing inputs remain pending. Retirement or deletion removes the target and Collector job through the same apply path, without per-Device federation rules. Failed inventory reads are retried, not treated as deletion. Current exporter input changes require restart and may interrupt other targets.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -33,10 +33,10 @@
   <text x="324" y="339" class="edge">Eligible + configured</text>
   <rect x="60" y="360" width="500" height="80" rx="10" class="box"/>
   <text x="310" y="392" class="label" text-anchor="middle">Compose matching site configuration</text>
-  <text x="310" y="418" class="detail" text-anchor="middle">Assignments + Collector jobs + Project routing</text>
+  <text x="310" y="418" class="detail" text-anchor="middle">Assignments + Collector jobs / attribution</text>
   <rect x="620" y="360" width="280" height="80" rx="10" class="box"/>
   <text x="760" y="392" class="label" text-anchor="middle">Remove desired target</text>
-  <text x="760" y="418" class="detail" text-anchor="middle">And its active Project routing</text>
+  <text x="760" y="418" class="detail" text-anchor="middle">And its Collector scrape job</text>
   <path d="M 310 440 L 310 490" class="line"/>
   <path d="M 760 440 L 760 490" class="line"/>
   <rect x="60" y="490" width="840" height="94" rx="10" fill="#f0fdf4" stroke="#96bda1" stroke-width="1.5"/>
@@ -45,5 +45,5 @@
   <text x="480" y="574" class="detail" text-anchor="middle">Preserve unrelated targets and jobs; retry incomplete application</text>
   <text x="60" y="621" class="detail">Failed inventory read ≠ deletion. No assignment expiry or per-scrape inventory calls.</text>
   <text x="60" y="648" class="detail">Shared updates may interrupt collection. Queued / historical samples retain original attribution.</text>
-  <text x="60" y="675" class="detail">Delivery and restart sequencing still require an implementation contract and live validation.</text>
+  <text x="60" y="675" class="detail">Delivery and restarts require reviewed ownership handoff and live validation.</text>
 </svg>

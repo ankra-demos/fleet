@@ -2,6 +2,7 @@ package hardwaretelemetrycontroller
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"time"
@@ -14,26 +15,23 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-type reference struct {
-	Resource  schema.GroupVersionResource `json:"resource"`
-	Namespace string                      `json:"namespace"`
-	Name      string                      `json:"name"`
-}
+var ErrLedgerMissing = errors.New("owned telemetry resources lack durable state; restore ledger and clear quarantine explicitly")
 
 type state struct {
-	Device        hardwaretelemetrydiscovery.Device `json:"device"`
-	Ledger        hardwaretelemetrydiscovery.Ledger `json:"ledger"`
-	Assignment    hardwarequalification.Assignment  `json:"assignment"`
-	LastDiscovery time.Time                         `json:"lastDiscovery"`
-	InputHash     string                            `json:"inputHash"`
-	ActiveDigest  string                            `json:"activeDigest"`
-	Resources     []reference                       `json:"resources"`
-	object        *unstructured.Unstructured
+	Device           hardwaretelemetrydiscovery.Device `json:"device"`
+	Ledger           hardwaretelemetrydiscovery.Ledger `json:"ledger"`
+	Assignment       hardwarequalification.Assignment  `json:"assignment"`
+	LastDiscovery    time.Time                         `json:"lastDiscovery"`
+	InputHash        string                            `json:"inputHash"`
+	CredentialSecret string                            `json:"credentialSecret"`
+	Enabled          bool                              `json:"enabled"`
+	Resources        []json.RawMessage                 `json:"resources,omitempty"`
+	object           *unstructured.Unstructured
 }
 
 func (controller *Controller) owned(object *unstructured.Unstructured, key string) bool {
 	labels := object.GetLabels()
-	return labels[managedLabel] == "true" && labels[controllerLabel] == controller.config.Render.ControllerID && labels[stateLabel] == key
+	return labels[managedLabel] == "true" && labels[controllerLabel] == controller.config.Render.ControllerID && labels[stateLabel] == key && len(object.GetOwnerReferences()) == 0
 }
 
 func (controller *Controller) states(ctx context.Context) (map[string]*state, error) {
@@ -56,10 +54,8 @@ func (controller *Controller) states(ctx context.Context) (map[string]*state, er
 		if object.GetName() != "telemetry-state-"+key || !controller.owned(object, key) || object.GetDeletionTimestamp() != nil {
 			return nil, ErrOwnership
 		}
-		for _, resource := range retained.Resources {
-			if !controller.allowed(resource) {
-				return nil, ErrOwnership
-			}
+		if len(retained.Resources) != 0 {
+			return nil, ErrLedgerMissing
 		}
 		retained.object = object.DeepCopy()
 		states[key] = &retained
@@ -68,213 +64,140 @@ func (controller *Controller) states(ctx context.Context) (map[string]*state, er
 }
 
 func (controller *Controller) save(ctx context.Context, retained *state) error {
-	body, err := json.Marshal(retained)
-	if err != nil || len(body) > 900000 {
-		return safeError("durable state encode")
-	}
 	key := stateKey(retained.Device)
+	object, err := controller.saveRecord(ctx, "telemetry-state-"+key, key, "state", retained, retained.object)
+	if err == nil {
+		retained.object = object
+	}
+	return err
+}
+
+func (controller *Controller) saveRecord(ctx context.Context, name, key, role string, value any, prior *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	body, err := json.Marshal(value)
+	if err != nil || len(body) > 900000 {
+		return nil, safeError("durable state encode")
+	}
 	object := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "data": map[string]any{"state.json": string(body)}}}
-	object.SetName("telemetry-state-" + key)
+	object.SetName(name)
 	object.SetNamespace(controller.config.Render.Namespace)
-	object.SetLabels(controller.labels(key, "state"))
+	object.SetLabels(controller.labels(key, role))
 	client := controller.clients.Local.Resource(configMaps).Namespace(object.GetNamespace())
-	if retained.object == nil {
+	if prior == nil {
 		created, err := client.Create(ctx, object, metav1.CreateOptions{})
 		if err != nil {
-			return safeError("durable state create")
+			return nil, safeError("durable state create")
 		}
-		retained.object = created
-		return nil
+		return created, nil
 	}
-	if !controller.owned(retained.object, key) {
-		return ErrOwnership
+	if !controller.owned(prior, key) || prior.GetDeletionTimestamp() != nil {
+		return nil, ErrOwnership
 	}
-	object.SetResourceVersion(retained.object.GetResourceVersion())
-	object.SetUID(retained.object.GetUID())
+	object.SetResourceVersion(prior.GetResourceVersion())
+	object.SetUID(prior.GetUID())
 	updated, err := client.Update(ctx, object, metav1.UpdateOptions{})
 	if err != nil {
-		return safeError("durable state update")
+		return nil, safeError("durable state update")
 	}
-	retained.object = updated
+	return updated, nil
+}
+
+func (controller *Controller) secret(ctx context.Context, name string) (*unstructured.Unstructured, map[string][]byte, error) {
+	object, err := controller.clients.Local.Resource(secrets).Namespace(controller.config.Render.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	if object.GetDeletionTimestamp() != nil {
+		return nil, nil, ErrOwnership
+	}
+	immutable, _, _ := unstructured.NestedBool(object.Object, "immutable")
+	if !immutable {
+		return nil, nil, errors.New("telemetry configuration Secret must be immutable")
+	}
+	data, found, err := unstructured.NestedStringMap(object.Object, "data")
+	if err != nil || !found {
+		return nil, nil, safeError("Secret decode")
+	}
+	files := map[string][]byte{}
+	for name, encoded := range data {
+		value, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, nil, safeError("Secret decode")
+		}
+		files[name] = value
+	}
+	return object, files, nil
+}
+
+func (controller *Controller) ensureSecret(ctx context.Context, name, key, role string, files map[string][]byte) error {
+	object, existing, err := controller.secret(ctx, name)
+	if err == nil {
+		if !controller.owned(object, key) || object.GetLabels()[roleLabel] != role || digest(existing) != digest(files) {
+			return ErrOwnership
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return safeError("immutable Secret preflight")
+	}
+	data := map[string]any{}
+	for name, value := range files {
+		data[name] = base64.StdEncoding.EncodeToString(value)
+	}
+	object = &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Secret", "immutable": true, "type": "Opaque", "data": data}}
+	object.SetName(name)
+	object.SetNamespace(controller.config.Render.Namespace)
+	object.SetLabels(controller.labels(key, role))
+	if _, err := controller.clients.Local.Resource(secrets).Namespace(object.GetNamespace()).Create(ctx, object, metav1.CreateOptions{}); err != nil {
+		return safeError("immutable Secret create")
+	}
 	return nil
 }
 
-func (controller *Controller) allowed(resource reference) bool {
-	if resource.Name == "" {
-		return false
-	}
-	if resource.Resource == federations {
-		return resource.Namespace == controller.config.Render.FederationNamespace
-	}
-	return resource.Namespace == controller.config.Render.Namespace && (resource.Resource == secrets || resource.Resource == configMaps || resource.Resource == deployments)
-}
-
-func objectReference(object *unstructured.Unstructured) (reference, error) {
-	resource := schema.GroupVersionResource{}
-	switch object.GetAPIVersion() + "/" + object.GetKind() {
-	case "v1/Secret":
-		resource = secrets
-	case "v1/ConfigMap":
-		resource = configMaps
-	case "apps/v1/Deployment":
-		resource = deployments
-	case "operator.victoriametrics.com/v1beta1/VMScrapeConfig":
-		resource = federations
-	default:
-		return reference{}, errors.New("renderer returned unsupported resource")
-	}
-	return reference{Resource: resource, Namespace: object.GetNamespace(), Name: object.GetName()}, nil
-}
-
-func (controller *Controller) remove(ctx context.Context, resource reference, key string) error {
-	if !controller.allowed(resource) {
-		return ErrOwnership
-	}
-	client := controller.clients.Local.Resource(resource.Resource).Namespace(resource.Namespace)
-	object, err := client.Get(ctx, resource.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return safeError("resource read before removal")
-	}
-	if !controller.owned(object, key) || object.GetLabels()[roleLabel] != "worker" {
-		return ErrOwnership
-	}
-	if object.GetDeletionTimestamp() == nil {
-		uid, version := object.GetUID(), object.GetResourceVersion()
-		policy := metav1.DeletePropagationForeground
-		err = client.Delete(ctx, resource.Name, metav1.DeleteOptions{PropagationPolicy: &policy, Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return safeError("resource removal")
-		}
-	}
-	_, err = client.Get(ctx, resource.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return safeError("resource absence verification")
-	}
-	return ErrPending
-}
-
-func (controller *Controller) withdraw(ctx context.Context, retained *state) error {
-	key := stateKey(retained.Device)
-	var failures []error
-	for _, resource := range retained.Resources {
-		if resource.Resource == federations {
-			failures = append(failures, controller.remove(ctx, resource, key))
-		}
-	}
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
-	for _, resource := range retained.Resources {
-		if resource.Resource == deployments {
-			failures = append(failures, controller.remove(ctx, resource, key))
-		}
-	}
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
-	remaining, err := list(ctx, controller.clients.Local.Resource(pods).Namespace(controller.config.Render.Namespace), stateLabel+"="+key, controller.config.MaxTargets*4)
+func (controller *Controller) checkOrphans(ctx context.Context, states map[string]*state) error {
+	site, err := controller.site(ctx)
 	if err != nil {
 		return err
 	}
-	if len(remaining) != 0 {
-		return ErrPending
-	}
-	for _, resource := range retained.Resources {
-		if resource.Resource != deployments && resource.Resource != federations {
-			failures = append(failures, controller.remove(ctx, resource, key))
+	for _, key := range site.LedgerKeys {
+		if states[key] == nil {
+			_, err := controller.saveRecord(ctx, "telemetry-quarantine-"+digest(key)[:40], key, "quarantine", map[string]string{"missingState": key}, nil)
+			return errors.Join(ErrLedgerMissing, err)
 		}
 	}
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
-	if len(retained.Resources) == 0 && retained.ActiveDigest == "" {
-		return nil
-	}
-	retained.Resources, retained.ActiveDigest = nil, ""
-	return controller.save(ctx, retained)
-}
-
-func (controller *Controller) put(ctx context.Context, desired *unstructured.Unstructured, key string) error {
-	resource, err := objectReference(desired)
-	if err != nil || !controller.allowed(resource) {
-		return ErrOwnership
-	}
-	client := controller.clients.Local.Resource(resource.Resource).Namespace(resource.Namespace)
-	current, err := client.Get(ctx, resource.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = client.Create(ctx, desired, metav1.CreateOptions{})
+	if site.object == nil {
+		generations, err := list(ctx, controller.clients.Local.Resource(secrets).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=generation", controller.config.MaxTargets*100)
 		if err != nil {
-			return safeError("workload resource creation")
+			return err
 		}
-		return nil
+		if len(generations) > 0 {
+			return ErrLedgerMissing
+		}
 	}
+	quarantines, err := list(ctx, controller.clients.Local.Resource(configMaps).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=quarantine", controller.config.MaxTargets*4)
 	if err != nil {
-		return safeError("workload resource read")
+		return err
 	}
-	if !controller.owned(current, key) || current.GetLabels()[roleLabel] != "worker" || current.GetDeletionTimestamp() != nil {
-		return ErrOwnership
+	if len(quarantines) != 0 {
+		return ErrLedgerMissing
 	}
-	if containsDesired(current.Object, desired.Object) {
-		return nil
+	objects, err := list(ctx, controller.clients.Local.Resource(secrets).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=credential-cache", controller.config.MaxTargets*100)
+	if err != nil {
+		return err
 	}
-	return errors.New("workload changed during reconciliation; replacement required")
-}
-
-func (controller *Controller) preflight(ctx context.Context, objects []*unstructured.Unstructured, key string) (bool, error) {
-	drift := false
-	for _, desired := range objects {
-		resource, err := objectReference(desired)
-		if err != nil || !controller.allowed(resource) {
-			return false, ErrOwnership
+	for _, resource := range []schema.GroupVersionResource{secrets, configMaps} {
+		legacy, err := list(ctx, controller.clients.Local.Resource(resource).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=worker", controller.config.MaxTargets*8)
+		if err != nil {
+			return err
 		}
-		current, err := controller.clients.Local.Resource(resource.Resource).Namespace(resource.Namespace).Get(ctx, resource.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			drift = true
+		objects = append(objects, legacy...)
+	}
+	for _, object := range objects {
+		key := object.GetLabels()[stateLabel]
+		if states[key] != nil {
 			continue
 		}
-		if err != nil {
-			return false, safeError("workload preflight")
-		}
-		if !controller.owned(current, key) || current.GetLabels()[roleLabel] != "worker" {
-			return false, ErrOwnership
-		}
-		if current.GetDeletionTimestamp() != nil || !containsDesired(current.Object, desired.Object) {
-			drift = true
-		}
+		_, err := controller.saveRecord(ctx, "telemetry-quarantine-"+digest(key)[:40], key, "quarantine", map[string]string{"secret": object.GetName()}, nil)
+		return errors.Join(ErrLedgerMissing, err)
 	}
-	return drift, nil
-}
-
-func containsDesired(current, desired any) bool {
-	if desiredMap, ok := desired.(map[string]any); ok {
-		currentMap, ok := current.(map[string]any)
-		if !ok {
-			return false
-		}
-		for key, value := range desiredMap {
-			if !containsDesired(currentMap[key], value) {
-				return false
-			}
-		}
-		return true
-	}
-	if desiredList, ok := desired.([]any); ok {
-		currentList, ok := current.([]any)
-		if !ok || len(currentList) != len(desiredList) {
-			return false
-		}
-		for index, value := range desiredList {
-			if !containsDesired(currentList[index], value) {
-				return false
-			}
-		}
-		return true
-	}
-	return digest(current) == digest(desired)
+	return nil
 }

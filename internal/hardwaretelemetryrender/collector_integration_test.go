@@ -25,8 +25,12 @@ func TestStockCollectorConfigurationValidation(t *testing.T) {
 	if err != nil || !strings.Contains(string(version), "0.164.0") {
 		t.Fatalf("expected stock contrib 0.164.0: %v, %s", err, version)
 	}
-	_, secret, _ := renderFixture(t)
-	config := document(t, secret.Data["collector.json"])
+	settings, _, _ := fixture()
+	resources, err := Render(settings, baseline(), twoTargets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := decode(t, resources.Files["collector.json"])
 	directory := t.TempDir()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -55,11 +59,13 @@ func TestStockCollectorConfigurationValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	receiver := config["receivers"].(map[string]any)["prometheus/fleet_hardware_candidate"].(map[string]any)
-	job := receiver["config"].(map[string]any)["scrape_configs"].([]any)[0].(map[string]any)
-	tls := job["tls_config"].(map[string]any)
-	for field, filename := range map[string]string{"ca_file": "ca.crt", "cert_file": "tls.crt", "key_file": "tls.key"} {
-		tls[field] = filepath.Join(directory, filename)
+	receiver := config["receivers"].(map[string]any)[receiverName].(map[string]any)
+	for _, value := range receiver["config"].(map[string]any)["scrape_configs"].([]any) {
+		job := value.(map[string]any)
+		tls := job["tls_config"].(map[string]any)
+		for field, filename := range map[string]string{"ca_file": "ca.crt", "cert_file": "tls.crt", "key_file": "tls.key"} {
+			tls[field] = filepath.Join(directory, filename)
+		}
 	}
 	body, err := json.Marshal(config)
 	if err != nil {
@@ -74,4 +80,27 @@ func TestStockCollectorConfigurationValidation(t *testing.T) {
 		t.Fatalf("rendered stock Collector validation failed: %v\n%s", err, output)
 	}
 	t.Logf("%s: rendered configuration validated; only TLS fixture paths changed", strings.TrimSpace(string(version)))
+	baselineCollector := decode(t, baseline().CollectorConfig)
+	exporter := config["exporters"].(map[string]any)[exporterName].(map[string]any)
+	exporter["auth"] = map[string]any{"authenticator": "basicauth/platform"}
+	exporter["tls"] = map[string]any{"ca_file": filepath.Join(directory, "ca.crt")}
+	baselineCollector["exporters"].(map[string]any)["prometheusremotewrite/platform"] = exporter
+	baselineCollector["extensions"].(map[string]any)["basicauth/platform"] = map[string]any{"client_auth": map[string]any{"username": "synthetic", "password": "synthetic"}}
+	baselineCollector["service"].(map[string]any)["extensions"] = []string{"health_check", "basicauth/platform"}
+	inputs := baseline()
+	inputs.CollectorConfig = encode(t, baselineCollector)
+	settings.RemoteWriteExporter = "prometheusremotewrite/platform"
+	resources, err = Render(settings, inputs, twoTargets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := decode(t, resources.Files["collector.json"])
+	reused["receivers"].(map[string]any)[receiverName] = receiver
+	if err := os.WriteFile(filename, encode(t, reused), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(binary, "validate", "--config="+filename).CombinedOutput(); err != nil {
+		t.Fatalf("existing PRW auth/TLS configuration rejected: %v\n%s", err, output)
+	}
+	t.Log("existing PRW auth/TLS and authenticator extension configuration validated")
 }

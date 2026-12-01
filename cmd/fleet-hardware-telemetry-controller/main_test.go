@@ -27,3 +27,14 @@ func TestConfigurationErrorsBeforeConnecting(t *testing.T) {
 		t.Fatalf("unexpected result: %v", err)
 	}
 }
+
+func TestInactiveByDefaultBeforeLoadingCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.json")
+	config := `{"authority":"example.test","scopes":[{"project":"owner","namespaces":["inventory"]}],"pollIntervalSeconds":1,"refreshIntervalSeconds":60,"discoveryTimeoutSeconds":10,"maxTargets":10,"baselineSecret":"baseline","sourceDeployment":{"name":"source","volume":"generation"},"collectorDeployment":{"name":"collector","volume":"generation"},"render":{"Namespace":"telemetry","ControllerID":"test"}}`
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--config", path, "--root-kubeconfig", "/does-not-exist"}); err == nil || err.Error() != "controller inactive; explicit --active is required" {
+		t.Fatalf("default mode connected: %v", err)
+	}
+}

@@ -1,130 +1,162 @@
-# Hardware telemetry resource renderer
+# Shared hardware telemetry configuration composition
 
-`Render(Config, hardwarequalification.Assignment, Credential)` is a pure,
-deterministic renderer. It performs no Kubernetes, inventory, filesystem, DNS,
-clock, or BMC reads. Its return value is desired configuration, not deployment,
-ownership, hardware qualification, or readiness evidence. The caller must already
-have authorized and qualified the dedicated read-only BMC credential before
-requesting a render: the source's `read_only_qualified: true` is that caller's
-attestation, not a role check performed here.
+This package implements the pure configuration-composition portion of the
+[revised architecture](../../docs/enhancements/hardware-telemetry/architecture.md).
+It emits protected files for an **existing shared exporter and stock Collector**.
+It emits no Kubernetes objects, workloads, Services, federation resources, or
+ownership leases. Successful rendering is not deployment, delivery, or readiness.
 
-The implementation follows the [trusted assignment contract](../../docs/enhancements/hardware-telemetry/trusted-assignment.md)
-and the [source runtime schema](../../third_party/idrac_exporter/README.md).
-Synthetic tests and an opt-in stock Collector configuration validation cover
-this renderer; resource application, live transport, and actual image/runtime
-compatibility require separate integration validation.
+## Contract
 
-## Desired resources
+```go
+type Config struct {
+    Namespace, ControllerID, GenerationName string
+    SourceURL string
+    ServerTLSSecret, ClientTLSSecret string
+    ServerName, ClientURISAN string
+    RemoteWriteURL, RemoteWriteExporter string
+    MaxSampleAgeSeconds int
+}
+type Credential struct { Username, Password, SPKISHA256 string }
+type Target struct {
+    Assignment hardwarequalification.Assignment
+    Credential Credential
+}
+type Inputs struct {
+    SourceConfig, CollectorConfig []byte
+    Files map[string][]byte
+}
+type Resources struct {
+    Name, Revision string
+    Files map[string][]byte
+}
+func Render(Config, Inputs, []Target) (Resources, error)
+```
 
-The result contains, in order:
+`Name` is the supplied stable `GenerationName`. `Revision` is the complete
+64-character SHA-256 digest of the versioned configuration and all output file
+names/bytes. TLS Secret names participate in the digest; their live contents are
+not read. The delivery owner must use immutable/versioned Secret references or
+independently reconcile TLS content rotation. Targets are sorted before
+composition, so enumeration order does not affect the digest. Input objects and
+file bytes are not mutated or aliased. All failures return empty resources and a
+single generic error that does not expose protected baseline inputs.
 
-1. One immutable `v1/Secret` containing `config.json`, `assignment.json`, and
-   `collector.json`. There is no credential-bearing ConfigMap. JSON encoding
-   preserves opaque username/password text without template or environment
-   interpolation. Empty credentials, username colons (unsupported by the source's
-   Basic authentication), invalid UTF-8, and invalid nonempty SPKI hashes fail
-   closed. An empty SPKI hash uses the source image's system trust roots.
-2. One singleton `apps/v1/Deployment` using `Recreate`. Its source and stock
-   Collector containers use caller-supplied SHA-256-digest-pinned images and their
-   image entrypoints. The reviewed source image entrypoint is
-   `/fleet-hardware-telemetry`; the Collector image must accept `--config` for
-   the compiled stock contrib configuration. No operator CR, Service, host
-   networking, API token, kubeconfig, signing key, or management credential is
-   required by either worker container.
-3. One `operator.victoriametrics.com/v1beta1` `VMScrapeConfig` in the configured
-   federation namespace. It selects exactly the assignment's Project name/UID,
-   authority, Device name/UID, `inventory_owner` visibility, and the two qualified
-   fan/temperature families. Relabel rules repeat these exact checks and retain
-   only the seven product labels plus `__name__`. Regex literals and PromQL string
-   values use their respective escaping rules; no rack/hostname identity is added.
+`Inputs` must come from the immutable, protected **operator baseline**, never the
+last rendered generation. Source and Collector documents accept single-document
+JSON or YAML mappings; output is normalized JSON. Duplicate mapping keys are
+rejected. Source configuration must include at least one existing raw target in
+its `targets` mapping, even when desired qualified targets are present. Sites
+containing only dynamically generated qualified targets are unsupported by this
+scoped integration. Existing raw credentials, targets, qualified entries, and arbitrary
+unrelated Collector settings are preserved semantically. Opaque `Files` bytes
+are preserved exactly. Comments and original document formatting are not kept.
+The caller is responsible for providing a valid, trusted baseline; composition
+is not a full source or Collector schema validator.
 
-All three objects carry exclusive controller/worker identity labels. The worker
-name hashes the length-delimited JSON tuple of authority, Project UID, and Device
-UID; it does not depend on mutable display names. `Revision` is a full SHA-256
-digest over configuration, assignment, credential, compiled files, and renderer
-format version. Bump the renderer format version when changing resource-template
-semantics outside those inputs. The Secret name ends with this complete revision;
-pod annotations and both configuration projections bind that generation. Do not
-log input values alongside this digest or treat a digest as a credential.
+Every desired assignment passes `CompileAssignmentMTLS`. Each contributes one
+uniquely named scrape job in `prometheus/fleet_hardware`; compiler-provided
+revision binding, source timestamps, mTLS, metric allowlisting, and exact
+Project/Device/component attribution remain unchanged. The source does not
+perform attribution. The dedicated `metrics/fleet_hardware` pipeline uses
+`filter/fleet_hardware` and `transform/fleet_hardware` before remote write.
+Unrelated receivers, processors, exporters, pipelines, extensions and service
+telemetry are not replaced.
 
-## Security and lifecycle boundaries
+## Delivery and mount contract
 
-Both containers run as nonroot UID/GID 65532, drop all capabilities, use runtime
-default seccomp, disallow privilege escalation, and have read-only root
-filesystems. Pod service-account-token automount is disabled. Configuration and
-TLS directory mounts are read-only Secret projections with mode `0440` and pod
-`fsGroup: 65532`. The source projection includes **both** `config.json` and
-`assignment.json` from the same immutable generation. The Collector projects
-only `collector.json`, so it does not receive BMC credentials. Neither projection
-uses `subPath`.
+| Output or dependency | Required location |
+| --- | --- |
+| Exporter configuration `config.json` | `/run/telemetry/config.json` |
+| Collector configuration `collector.json` | `/run/telemetry/collector.json` |
+| Generated assignment files | `/run/telemetry/assignment-<full target SHA-256>.json` |
+| Baseline `Files` | `/run/telemetry/<original safe filename>` |
+| `ServerTLSSecret` certificate, key, client CA | `/run/telemetry-server/{tls.crt,tls.key,ca.crt}` |
+| `ClientTLSSecret` certificate, key, server CA | `/run/telemetry-client/{tls.crt,tls.key,ca.crt}` |
 
-Server and client TLS use separate caller-owned Secrets and separate mounts.
-Each projects only `ca.crt`, `tls.crt`, and `tls.key`; extra keys, especially CA
-signing keys, are never mounted. The caller must supply proper leaf certificates,
-CA bundles, server name, and exact client URI SAN. The renderer cannot inspect
-those Secrets or verify their contents. Use new Secret names when rotating TLS:
-the names participate in the revision, but unseen Secret contents cannot. The
-source's immutable-input guard latches unavailable if mounted TLS changes without
-a process restart.
+Mount these as protected read-only files (for example mode `0440` with the proper
+reader group), not public ConfigMaps. The exporter requires restricted regular
+files. The delivery owner may project only the files required by each process;
+the Collector does not need BMC credentials or assignment files. Baseline file
+references outside these mounts remain the operator's responsibility.
 
-Qualified HTTPS/mTLS binds `127.0.0.1:9349`; raw diagnostics bind
-`127.0.0.1:9348`. The Collector scrapes loopback HTTPS with verified server TLS
-and its client leaf. It calls `CompileAssignmentMTLS` without modifying the
-assignment, preserving raw temperature context in the assignment while matching
-the upstream emitter's lowercased temperature label. The compiler output is
-composed without another interpolation pass. Its dollar restrictions/escaping
-must survive Collector environment expansion; credentials are not Collector
-configuration and are never passed through that expansion.
+`SourceURL` must be an explicit HTTPS origin with a port and no path. New
+qualified listeners bind `0.0.0.0:<that port>` and require the configured client
+URI SAN and mTLS files above. Provision routing, a matching server certificate,
+and network restrictions separately. Existing qualified listeners are retained
+only when their security references and port match; conflicting listener
+configuration fails rather than overwriting an operator-owned surface. The
+existing raw listener and raw targets are not reconfigured.
 
-Processor, exporter, and service settings are based on the reviewed infra
-`apps/fleet-system/hardware-telemetry/otel/staging/runtime/collector.json`:
-two-family filtering, negative fan/nonfinite rejection, resource/scope cleanup,
-suffix-free remote write, no target/scope metadata, no queue/retry, and a two-second
-export timeout. Federation follows the sibling `staging/federation/scrape.yaml`
-shape. Remote write accepts explicit HTTP or HTTPS URLs without embedded
-credentials, query strings, fragments, interpolation, or unclean paths. HTTP is
-for an explicitly trusted internal ingestion destination, not confidential
-transport over an untrusted network. Federation takes a host:port, not a URL;
-its fixed path is `/select/0/prometheus/federate`.
+`RemoteWriteURL` is an explicit operator-supplied Platform Telemetry **Prometheus
+remote-write metrics ingress**, never an inferred URL or a logs OTLP gateway.
+Known OTLP `/v1/logs` and `/v1/metrics` paths are rejected, but string validation
+cannot prove that a destination implements remote write or reaches Project
+queries. With empty `RemoteWriteExporter`, a dedicated
+`prometheusremotewrite/fleet_hardware` exporter is created without invented
+authentication. If the ingress needs authentication or custom TLS, specify an
+existing baseline PRW exporter in `RemoteWriteExporter`; its endpoint must exactly
+match `RemoteWriteURL`. All its auth, TLS, headers, queue and extension references
+are retained. To prevent shared exporter options from changing metric identity,
+reuse requires explicit `UnderscoreEscapingWithoutSuffixes` translation,
+`target_info.enabled: false`, `disable_scope_info: true`, and
+`resource_to_telemetry_conversion.enabled: false`; nonempty `external_labels` or
+`namespace` are rejected, not overwritten. Extensions and file dependencies must
+already be configured in the baseline and deployment.
 
-The aggregate decoded Secret data is bounded to Kubernetes' 1 MiB limit; this
-also bounds the source configuration below its 1 MiB limit and the assignment
-below its 2 MiB guard limit. Source sample-age input is restricted to 1–600
-seconds. Errors omit input values.
+## Ownership, removal and limits
 
-The reconciliation owner must terminate predecessors and confirm removal before
-activating replacements where required. `Recreate` is not a cross-controller,
-cross-process, or partition fencing proof. This package neither touches existing
-legacy raw workloads nor shares their in-process BMC concurrency gates. Concurrent
-independent raw and qualified processes can each issue BMC reads; the operator
-must budget or disable that combined load. Unknown cleanup or termination remains
-unknown. Queued/historical samples retain their original labels; replacing these
-objects does not retroactively fence telemetry.
+Generated names are reserved. A baseline collision on a generated target,
+qualified target, receiver, processor, pipeline, exporter or filename fails
+closed. Explicit existing-exporter reuse is the only exporter exception.
+Prior generated receivers/processors/pipelines and reserved assignment references
+are rejected as baseline inputs, including when the desired set is empty.
+No prefix-based deletion is performed against operator configuration.
 
-## Synthetic validation
+Removal means recomposing from the same immutable baseline with a smaller desired
+set, then replacing the previous **whole generation** through its single delivery
+owner. Removed assignment files, qualified targets and jobs are absent from the
+new output; the caller must not merge them back from the old generation. With no
+desired targets, only the baseline source, Collector configuration and files
+remain. A valid baseline raw collection path therefore survives withdrawal.
+An empty source baseline is rejected before any generation is returned: the
+exporter requires at least one target, so withdrawal must never knowingly produce
+an unusable zero-target source configuration. No stop/start or workload policy is
+implemented here.
 
-From the repository root:
+Duplicate targets, Project/Device identities, physical IDs, System UUIDs and BMC
+endpoints within the desired set fail closed. Generated filenames use hashes,
+not user-selected paths. Input files must be safe single-component keys.
+The combined source target count is bounded at the exporter's current 256-target
+limit. Aggregate input bytes and aggregate output file bytes are each bounded at
+1 MiB, including opaque baseline files and JSON escaping expansion. Oversize
+results fail as a whole; no partial generation or automatic sharding is emitted.
+
+The renderer does not persist assignments, perform discovery, read credentials,
+apply revisions, restart processes, retry partial applies, or validate BMCs.
+The caller must retain exact inputs and operation authority before effects and
+verify coordinated adoption of a generation. Updating shared processes can
+interrupt other targets. Removal does not purge queued or historical samples.
+Platform Telemetry owns any linkage from ingress storage to the Project query
+and export store. Removing an old fixed-device federation bridge before that
+linkage is verified can lose visibility even when remote write succeeds; this
+package intentionally emits no replacement bridge or federation rule.
+
+## Validation
 
 ```sh
 go test -race ./internal/hardwaretelemetryrender ./internal/hardwareotelconfig ./internal/hardwarequalification
+FLEET_TEST_OTELCOL_BINARY=/private/tmp/fleet-otel-pipeline-lab/otelcol-contrib go test -count=1 -run TestStockCollectorConfigurationValidation -v ./internal/hardwaretelemetryrender
 git diff --check
 ```
 
-With an independently reviewed stock contrib 0.164.0 binary already on disk:
-
-```sh
-FLEET_TEST_OTELCOL_BINARY=/path/to/otelcol-contrib go test -run TestStockCollectorConfigurationValidation -v ./internal/hardwaretelemetryrender
-```
-
-The opt-in test renders the same synthetic configuration, changes only its three
-TLS file references to temporary synthetic certificate/key fixtures, and runs
-`validate --config=...`. It does not start collection or make live requests. This
-checks actual CLI configuration validity separately from unit-test assertions;
-it is not a successful scrape, remote-write, image, or Kubernetes admission test.
-
-Tests cover concurrent determinism, identity separation, configuration and
-credential rotation, Kubernetes object structure, exact generation projections,
-loopback transport, leaf-only TLS, credential encoding/isolation, stock pipeline
-composition, temperature normalization, narrow federation and regex escaping,
-unsafe input rejection, and exact aggregate byte bounds. They use synthetic
-credentials and do not call live APIs or BMCs.
+Unit tests cover multi-target composition, unchanged assignment compiler output,
+raw baseline preservation, unrelated metrics/logs pipelines and extensions,
+protected exporter options, concurrent determinism, immutable input/output
+isolation, generation rotation, withdrawal, namespace collisions, malformed
+inputs and exact aggregate size bounds. All credentials and endpoints are
+synthetic. The opt-in integration test validates a composed two-target pipeline
+using a locally reviewed **stock contrib 0.164.0** binary. It changes only scrape
+TLS file paths to temporary synthetic fixtures before `validate`; it does not
+start collection or contact any service. This passed locally, but does not
+establish live source scraping, remote-write delivery, or Project visibility.

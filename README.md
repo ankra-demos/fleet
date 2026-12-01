@@ -62,9 +62,11 @@ authentication, source timestamps, and sample freshness. The control plane owns
 stale assignments and target removal. The proposed
 [Device BMC telemetry architecture](docs/enhancements/hardware-telemetry/architecture.md)
 automates configuration of the existing shared exporter and OpenTelemetry
-Collector from registered Devices. It supersedes the per-device worker deployment
-model in the inactive controller prototype; dynamic shared-pipeline integration
-is not yet implemented or verified live.
+Collector from registered Devices. The controller composes protected site
+generations and coordinates their application to explicitly handed-off shared
+workloads. Synthetic lifecycle tests cover this integration; installation remains
+inactive and dynamic delivery has not been verified live. Platform Telemetry owns
+downstream distribution; Fleet generates no per-Device federation rules.
 
 Control-plane [resource metadata](docs/enhancements/hardware-telemetry/resource-metadata.md)
 is a separate feed: Fleet defines

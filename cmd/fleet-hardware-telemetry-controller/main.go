@@ -35,7 +35,8 @@ func main() {
 func run(arguments []string) error {
 	flags := flag.NewFlagSet("fleet-hardware-telemetry-controller", flag.ContinueOnError)
 	configuration := flags.String("config", "", "Controller JSON configuration file")
-	localPath := flags.String("kubeconfig", "", "Local worker-cluster kubeconfig; empty uses in-cluster credentials")
+	active := flags.Bool("active", false, "Explicitly enable shared-site reconciliation; inactive by default")
+	localPath := flags.String("kubeconfig", "", "Shared-site cluster kubeconfig; empty uses in-cluster credentials")
 	rootPath := flags.String("root-kubeconfig", "", "Explicit root Project-reader kubeconfig")
 	projectPath := flags.String("project-kubeconfig", "", "Project-reader kubeconfig template; defaults to root-kubeconfig")
 	if err := flags.Parse(arguments); errors.Is(err, flag.ErrHelp) {
@@ -66,9 +67,12 @@ func run(arguments []string) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
+	if !*active {
+		return errors.New("controller inactive; explicit --active is required")
+	}
 	localConfig, err := clientcmd.BuildConfigFromFlags("", *localPath)
 	if err != nil {
-		return errors.New("cannot load worker-cluster credentials")
+		return errors.New("cannot load shared-site cluster credentials")
 	}
 	rootConfig, err := clientcmd.BuildConfigFromFlags("", *rootPath)
 	if err != nil {
@@ -84,7 +88,7 @@ func run(arguments []string) error {
 	localConfig.Timeout, rootConfig.Timeout, projectConfig.Timeout = 20*time.Second, 20*time.Second, 20*time.Second
 	localClient, err := dynamic.NewForConfig(localConfig)
 	if err != nil {
-		return errors.New("cannot construct worker API client")
+		return errors.New("cannot construct shared-site API client")
 	}
 	rootClient, err := dynamic.NewForConfig(rootConfig)
 	if err != nil {
