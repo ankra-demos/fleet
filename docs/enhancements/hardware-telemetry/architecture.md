@@ -25,30 +25,7 @@ service described in the [original enhancement](README.md).
 
 ## Architectural overview
 
-```text
-CONTROL PLANE
-Fleet Devices + Project identity     Site credential and trust references
-                  \                  /
-                 Fleet telemetry configuration reconciler
-                  | bounded Redfish discovery
-                  | durable sensor-to-component mapping
-                  v
-          Consistent desired configuration for each site
-          (exporter targets, Collector jobs, Project routing)
-                  |
-DATA PLANE        v
-BMC -- Redfish/verified TLS --> existing hardware exporter
-                                  |
-                           qualified HTTPS/mTLS
-                                  |
-                        existing OpenTelemetry Collector
-                                  |
-                         shared metrics ingestion
-                                  |
-                     existing Project federation/query API
-                                  |
-                         Grafana / customer queries
-```
+![Fleet configures the existing shared exporter and OpenTelemetry Collector; BMC samples flow through shared ingestion and Project queries](diagrams/shared-pipeline.svg)
 
 The arrows in the data plane show sample flow. The exporter initiates bounded
 read-only BMC requests; the Collector initiates scrapes of the exporter. Neither
@@ -78,6 +55,8 @@ owner. Fleet supplies desired routing; it does not take over the federation
 service or query authorization.
 
 ## Device and configuration lifecycle
+
+![Registration and changes compose site configuration; retirement removes targets and routing through the same coordinated apply path](diagrams/shared-target-lifecycle.svg)
 
 1. **Register.** Observe Devices within an explicitly authorized inventory scope.
    Select eligible lifecycle states and resolve the site, BMC route, credentials,
