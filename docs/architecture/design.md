@@ -59,6 +59,18 @@ their owning services. Fleet consumes these contracts and their evidence.
 
 ## Lifecycle and authority contracts
 
+Hardware telemetry follows a separate
+[ownership boundary](../enhancements/hardware-telemetry/README.md#telemetry-ownership-boundary):
+Fleet qualifies and attributes sensor samples using direct inventory reads;
+resource-metrics generates control-plane metadata from
+[Fleet-owned policies](../enhancements/hardware-telemetry/resource-metadata.md);
+shared telemetry handles ingestion, storage, federation, and customer query/export
+authorization. These are complementary feeds, not a synchronous metrics join.
+Sensor readings never belong in Kubernetes status, and metadata observations do
+not establish provisioning or allocation authority. Customer rollout and read
+authorization require independent qualification; this boundary is not a claim
+of deployed behavior.
+
 1. **Preserve distinct identities.** DeviceClaim describes an approved physical
    installation; Device identifies an actual asset; MachineCapacity represents
    provider supply; a customer Machine receives one immutable MachineAllocation;

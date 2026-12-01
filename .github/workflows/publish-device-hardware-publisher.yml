@@ -1,0 +1,32 @@
+name: Publish Fleet Device hardware publisher
+
+on:
+  push:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  validate-device-hardware-publisher:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -count=1 -race ./internal/devicehardwarepublisher ./internal/devicehardwaremetrics ./internal/hardwaremetrics ./cmd/fleet-device-hardware-publisher
+      - run: go vet ./internal/devicehardwarepublisher ./internal/devicehardwaremetrics ./cmd/fleet-device-hardware-publisher
+  publish-device-hardware-publisher-image:
+    needs: validate-device-hardware-publisher
+    permissions:
+      id-token: write
+      contents: read
+      packages: write
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.27.1
+    with:
+      image-name: fleet-device-hardware-publisher
+      dockerfile-path: build/device-hardware-publisher.Dockerfile
+      platforms: linux/amd64,linux/arm64

@@ -1,0 +1,10 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fleet-resource-metrics-device-reader
+  labels:
+    resourcemetrics.miloapis.com/aggregate-to-reader: "true"
+rules:
+  - apiGroups: [fleet.datumapis.com]
+    resources: [devices]
+    verbs: [get, list, watch]
