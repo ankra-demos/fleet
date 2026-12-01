@@ -16,11 +16,11 @@ func fixture() (time.Time, Policy, Snapshot, Reading) {
 		Device:  Device{Name: "server-1", UID: "device-1", Evidence: e, OwnershipID: "owner-1", OwnedSince: since},
 		Project: Project{AuthorityID: "milo-example", Name: "project-a", UID: "project-uid-a", Evidence: e},
 		Mapping: Mapping{Evidence: e, DeviceUID: "device-1", PhysicalID: "physical-1", TargetID: "target-1", ValidSince: since,
-			Sensors: []Sensor{{FanFamily, 1}, {TemperatureFamily, 2}}},
+			Sensors: []Sensor{{Family: FanFamily, Component: 1}, {Family: TemperatureFamily, Component: 2}}},
 	}}}
 	value := 1200.0
 	r := Reading{DeviceUID: "device-1", OwnershipID: "owner-1", MappingRevision: "revision-1", ProjectUID: "project-uid-a", ProjectAuthority: "milo-example",
-		Sensor: Sensor{FanFamily, 1}, Value: &value, ObservedAt: now.Add(-time.Second)}
+		Sensor: Sensor{Family: FanFamily, Component: 1}, Value: &value, ObservedAt: now.Add(-time.Second)}
 	return now, Policy{MaxAuthorityAge: time.Minute, MaxSampleAge: 2 * time.Minute}, snapshot, r
 }
 
@@ -298,7 +298,7 @@ func TestNumericAndFreshnessBoundaries(t *testing.T) {
 			}
 		}
 	}
-	r.Sensor = Sensor{TemperatureFamily, 2}
+	r.Sensor = Sensor{Family: TemperatureFamily, Component: 2}
 	v := -20.0
 	r.Value = &v
 	got, err := ProjectReadings(now, p, s, []Reading{r})

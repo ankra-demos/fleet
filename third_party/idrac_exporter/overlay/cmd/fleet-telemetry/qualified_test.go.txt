@@ -1,0 +1,261 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mrlhansen/idrac_exporter/internal/collector"
+	qualification "github.com/mrlhansen/idrac_exporter/internal/hardwarequalification"
+)
+
+type qualifiedHTTPFixture struct {
+	handler                                                   http.Handler
+	bundle                                                    qualification.Bundle
+	configFile, generationFile, tokenFile, caFile, bundleFile string
+	calls                                                     atomic.Int32
+	changeRevision                                            atomic.Bool
+	thermal                                                   func(*http.Request)
+}
+
+func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
+	t.Helper()
+	fixture := &qualifiedHTTPFixture{}
+	directory := t.TempDir()
+	write := func(name string, body []byte) string {
+		filename := filepath.Join(directory, name)
+		if err := os.WriteFile(filename, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return filename
+	}
+	uuid := "00000000-0000-4000-8000-000000000001"
+	hardware := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		username, password, ok := request.BasicAuth()
+		if request.Method != "GET" || !ok || username != "bmc-reader" || password != "synthetic-bmc-secret" {
+			t.Error("wrong BMC authentication")
+		}
+		switch request.URL.Path {
+		case "/redfish/v1/":
+			fmt.Fprint(writer, `{"Systems":{"@odata.id":"/redfish/v1/Systems"},"Chassis":{"@odata.id":"/redfish/v1/Chassis"}}`)
+		case "/redfish/v1/Systems":
+			fmt.Fprint(writer, `{"Members":[{"@odata.id":"/redfish/v1/Systems/Self"}],"Members@odata.count":1}`)
+		case "/redfish/v1/Chassis":
+			fmt.Fprint(writer, `{"Members":[{"@odata.id":"/redfish/v1/Chassis/Self"}],"Members@odata.count":1}`)
+		case "/redfish/v1/Systems/Self":
+			fmt.Fprintf(writer, `{"UUID":%q,"Status":{"Health":"OK"}}`, uuid)
+		case "/redfish/v1/Chassis/Self":
+			fmt.Fprint(writer, `{"Thermal":{"@odata.id":"/redfish/v1/Chassis/Self/Thermal"}}`)
+		case "/redfish/v1/Chassis/Self/Thermal":
+			if fixture.thermal != nil {
+				fixture.thermal(request)
+			}
+			timer := time.NewTimer(2 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-request.Context().Done():
+				return
+			}
+			fmt.Fprint(writer, `{"Fans":[{"MemberId":"fan-1","Name":"Fan","ReadingUnits":"RPM","Reading":0,"Status":{"Health":"OK","State":"Enabled"}}],"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":-5,"Status":{"State":"Enabled"}}]}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(hardware.Close)
+	inventory := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		call := fixture.calls.Add(1)
+		if request.Method != "GET" || request.Header.Get("Authorization") != "Bearer synthetic-api-token" {
+			t.Error("wrong inventory authentication")
+		}
+		metadata := qualification.Metadata{Name: "owner", UID: "project-1", ResourceVersion: "1"}
+		switch request.URL.Path {
+		case "/apis/resourcemanager.miloapis.com/v1alpha1/projects/owner":
+		case "/apis/resourcemanager.miloapis.com/v1alpha1/projects/owner/control-plane/apis/fleet.datumapis.com/v1alpha1/namespaces/inventory/devices/server-1":
+			metadata.Name, metadata.Namespace, metadata.UID = "server-1", "inventory", "device-1"
+		default:
+			t.Error("unexpected API path")
+			http.NotFound(writer, request)
+			return
+		}
+		if fixture.changeRevision.Load() && call%4 == 0 {
+			metadata.ResourceVersion = "new-revision"
+		}
+		json.NewEncoder(writer).Encode(map[string]any{"metadata": metadata, "spec": map[string]any{"identity": map[string]string{"systemUUID": uuid}}})
+	}))
+	t.Cleanup(inventory.Close)
+	fixture.bundle = qualification.Bundle{Target: "asset-a", ProjectAuthority: strings.TrimPrefix(inventory.URL, "https://"), Project: "owner", ProjectUID: "project-1", ProjectRevision: "1", Namespace: "inventory", Device: "server-1", DeviceUID: "device-1", DeviceRevision: "1", PhysicalID: "asset-a", SystemUUID: uuid, Endpoint: hardware.URL, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self", ThermalPath: "/redfish/v1/Chassis/Self/Thermal", QualifiedAt: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Hour), EvidenceRef: "reviewed", Sensors: []qualification.SensorMapping{{Family: qualification.FanFamily, Component: 0, ID: "fan-1", Name: "Fan", Units: "rpm"}, {Family: qualification.TemperatureFamily, Component: 1, ID: "temp-1", Name: "Inlet", Units: "celsius"}}}
+	bundleJSON, err := json.Marshal(fixture.bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.bundleFile = write("bundle.json", bundleJSON)
+	fixture.generationFile = write("active-generation", []byte("generation-one\n"))
+	fixture.tokenFile = write("api-token", []byte("synthetic-api-token\n"))
+	fixture.caFile = write("api-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inventory.Certificate().Raw}))
+	caFile := write("hardware-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hardware.Certificate().Raw}))
+	settings := settings{ActiveGenerationFile: fixture.generationFile, Targets: map[string]collector.FleetTarget{"asset-a": {Endpoint: hardware.URL, Username: "bmc-reader", Password: "synthetic-bmc-secret", ReadOnlyQualified: true, CAFile: caFile, SystemPath: fixture.bundle.SystemPath, ChassisPath: fixture.bundle.ChassisPath}}, Qualified: map[string]qualifiedSettings{"asset-a": {BundleFile: fixture.bundleFile, APIEndpoint: inventory.URL, APICAFile: fixture.caFile, APITokenFile: fixture.tokenFile, MaxSampleAgeSeconds: 60}}}
+	settingsJSON, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.configFile = write("source.json", settingsJSON)
+	loaded, err := readSettings(fixture.configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.handler, err = handler(loaded, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture
+}
+
+func (fixture *qualifiedHTTPFixture) path() string {
+	return "/scrape/qualified?" + url.Values{"target": {fixture.bundle.Target}, "revision": {fixture.bundle.Revision()}}.Encode()
+}
+
+func TestQualifiedHTTPExactSelectionAndTimestamp(t *testing.T) {
+	fixture := newQualifiedHTTPFixture(t)
+	for _, path := range []string{"/scrape/qualified", "/scrape/qualified?target=asset-a", "/scrape/qualified?target=asset-a&revision=unknown", fixture.path() + "&revision=other", fixture.path() + "&extra=1", "/scrape/qualified?target=other&revision=" + fixture.bundle.Revision()} {
+		response := httptest.NewRecorder()
+		fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+		if response.Code == 200 || strings.Contains(response.Body.String(), "idrac_") || fixture.calls.Load() != 0 {
+			t.Fatal("unsafe selection", path, response.Code)
+		}
+	}
+	response := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(response, httptest.NewRequest("POST", fixture.path(), nil))
+	if response.Code != 405 || fixture.calls.Load() != 0 {
+		t.Fatal("method accepted")
+	}
+	start := time.Now()
+	response = httptest.NewRecorder()
+	fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
+	if response.Code != 200 || fixture.calls.Load() != 4 {
+		t.Fatalf("qualified response %d %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, forbidden := range []string{"fleet_hardware_", "idrac_system_", "idrac_sensors_fan_health", "project_uid", "device_uid", "synthetic-"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatal("forbidden source output", forbidden)
+		}
+	}
+	count := 0
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			t.Fatal("missing explicit timestamp", line)
+		}
+		timestamp, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || !time.UnixMilli(timestamp).After(start) || time.UnixMilli(timestamp).After(time.Now()) {
+			t.Fatal("wrong timestamp", line)
+		}
+		count++
+	}
+	if count != 2 {
+		t.Fatal("missing qualified metrics", body)
+	}
+}
+
+func TestQualifiedHTTPLateFailureAndRawIndependence(t *testing.T) {
+	fixture := newQualifiedHTTPFixture(t)
+	fixture.changeRevision.Store(true)
+	response := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
+	if response.Code != 503 || strings.Contains(response.Body.String(), "idrac_") || fixture.calls.Load() != 4 {
+		t.Fatal("partial qualified body", response.Body.String())
+	}
+	raw := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(raw, httptest.NewRequest("GET", "/scrape?target=asset-a", nil))
+	if raw.Code != 200 || !strings.Contains(raw.Body.String(), "idrac_sensors_fan_speed") {
+		t.Fatal("inventory failure blocked raw")
+	}
+	fixture.changeRevision.Store(false)
+	recovered := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(recovered, httptest.NewRequest("GET", fixture.path(), nil))
+	if recovered.Code != 200 {
+		t.Fatal("transient failure did not recover")
+	}
+}
+
+func TestQualifiedHTTPProtectedInputLatch(t *testing.T) {
+	for _, input := range []string{"source", "generation", "token", "trust", "bundle"} {
+		t.Run(input, func(t *testing.T) {
+			fixture := newQualifiedHTTPFixture(t)
+			path := map[string]string{"source": fixture.configFile, "generation": fixture.generationFile, "token": fixture.tokenFile, "trust": fixture.caFile, "bundle": fixture.bundleFile}[input]
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.thermal = func(*http.Request) {
+				if err := os.WriteFile(path, []byte("replaced"), 0600); err != nil {
+					t.Error(err)
+				}
+			}
+			response := httptest.NewRecorder()
+			fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
+			if response.Code != 503 || strings.Contains(response.Body.String(), "idrac_") {
+				t.Fatal("changed input accepted")
+			}
+			fixture.thermal = nil
+			if err = os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			response = httptest.NewRecorder()
+			fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
+			if response.Code != 503 {
+				t.Fatal("restoration cleared latch")
+			}
+			raw := httptest.NewRecorder()
+			fixture.handler.ServeHTTP(raw, httptest.NewRequest("GET", "/scrape?target=asset-a", nil))
+			if !strings.Contains(raw.Body.String(), "idrac_sensors_temperature") {
+				t.Fatal("raw disabled by guard")
+			}
+		})
+	}
+}
+
+func TestQualifiedHTTPCancellationAndConcurrency(t *testing.T) {
+	fixture := newQualifiedHTTPFixture(t)
+	entered := make(chan struct{})
+	fixture.thermal = func(request *http.Request) { close(entered); <-request.Context().Done() }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil).WithContext(ctx))
+	}()
+	<-entered
+	overlapping := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(overlapping, httptest.NewRequest("GET", fixture.path(), nil))
+	if overlapping.Code != 503 {
+		t.Error("qualified overlap accepted")
+	}
+	raw := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(raw, httptest.NewRequest("GET", "/scrape?target=asset-a", nil))
+	if strings.Contains(raw.Body.String(), "idrac_sensors_") {
+		t.Error("raw overlap accepted")
+	}
+	cancel()
+	<-done
+	if response.Code != 503 || strings.Contains(response.Body.String(), "idrac_") {
+		t.Fatal("cancelled response committed")
+	}
+}

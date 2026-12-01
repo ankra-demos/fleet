@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -35,6 +36,7 @@ func TestInventoryRedirectsRejected(t *testing.T) {
 				http.Redirect(writer, request, destination.URL, http.StatusFound)
 			}))
 			ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw})
+			config.ProjectAuthority = strings.TrimPrefix(origin.URL, "https://")
 			reader, err := authorityFromConfig(config, &rest.Config{Host: origin.URL, BearerToken: "synthetic-reader", TLSClientConfig: rest.TLSClientConfig{CAData: ca}})
 			if err != nil {
 				t.Fatal(err)

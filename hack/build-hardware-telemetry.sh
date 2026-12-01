@@ -23,7 +23,10 @@ find "$root/third_party/idrac_exporter/overlay" -name '*.go.txt' | while IFS= re
   mkdir -p "$(dirname "$destination")"
   cp "$file" "$destination"
 done
+mkdir -p "$work/build/internal/hardwarequalification"
+cp "$root"/internal/hardwarequalification/*.go "$work/build/internal/hardwarequalification/"
 cd "$work/build"
-test -z "$(gofmt -l internal/collector/fleet*.go cmd/fleet-telemetry/*.go)"
-go test -mod=readonly -race ./internal/collector ./cmd/fleet-telemetry
+test -z "$(gofmt -l internal/collector/fleet*.go cmd/fleet-telemetry/*.go internal/hardwarequalification/*.go)"
+test "$(go list -mod=readonly -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./internal/hardwarequalification | sed '/^$/d')" = github.com/mrlhansen/idrac_exporter/internal/hardwarequalification
+go test -mod=readonly -race ./internal/hardwarequalification ./internal/collector ./cmd/fleet-telemetry
 CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o "$output" ./cmd/fleet-telemetry
