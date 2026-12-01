@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +23,7 @@ import (
 )
 
 type settings struct {
+	QualifiedListener    *qualifiedListenerSettings       `json:"qualified_listener,omitempty"`
 	Targets              map[string]collector.FleetTarget `json:"targets"`
 	Qualified            map[string]qualifiedSettings     `json:"qualified,omitempty"`
 	ActiveGenerationFile string                           `json:"active_generation_file,omitempty"`
@@ -53,7 +56,25 @@ func readSettings(filename string) (settings, error) {
 	return result, nil
 }
 
+type listeners struct {
+	raw       http.Handler
+	qualified http.Handler
+	tls       *tls.Config
+}
+
 func handler(settings settings, timeout time.Duration) (http.Handler, error) {
+	all, err := buildHandlers(settings, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return all.raw, nil
+}
+
+func buildHandlers(settings settings, timeout time.Duration) (*listeners, error) {
+	if (len(settings.Qualified) > 0) != (settings.QualifiedListener != nil) {
+		return nil, errors.New("qualified listener and targets must be configured together")
+	}
+	result := &listeners{}
 	config.Config = config.NewConfig()
 	config.Config.MetricsPrefix = "idrac"
 	handlers := map[string]http.Handler{}
@@ -94,11 +115,11 @@ func handler(settings settings, timeout time.Duration) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	if len(settings.Qualified) > 0 {
-		qualified, err := qualifiedHandler(settings, collectors, timeout)
+		qualified, tlsConfig, err := qualifiedHandler(settings, collectors, timeout)
 		if err != nil {
 			return nil, err
 		}
-		mux.Handle("/scrape/qualified", qualified)
+		result.qualified, result.tls = qualified, tlsConfig
 	}
 	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet {
@@ -124,7 +145,8 @@ func handler(settings settings, timeout time.Duration) (http.Handler, error) {
 		}
 		selected.ServeHTTP(writer, request)
 	})
-	return mux, nil
+	result.raw = mux
+	return result, nil
 }
 
 func urlQuery(request *http.Request) (string, error) {
@@ -144,15 +166,25 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mux, err := handler(settings, *timeout)
+	all, err := buildHandlers(settings, *timeout)
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: *timeout + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
-	if server.ListenAndServe() != nil {
-		return errors.New("hardware HTTP server stopped")
+	makeServer := func(address string, handler http.Handler) *http.Server {
+		return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: *timeout + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0)}
 	}
-	return nil
+	raw := makeServer(*listen, all.raw)
+	defer raw.Close()
+	stopped := make(chan error, 2)
+	if all.qualified != nil {
+		secure := makeServer(settings.QualifiedListener.Listen, all.qualified)
+		secure.TLSConfig = all.tls
+		defer secure.Close()
+		go func() { stopped <- secure.ListenAndServeTLS("", "") }()
+	}
+	go func() { stopped <- raw.ListenAndServe() }()
+	<-stopped
+	return errors.New("hardware HTTP server stopped")
 }
 
 func main() {

@@ -1,0 +1,251 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestQualifiedClientExpiryAtRequestAndOutput(t *testing.T) {
+	for _, duringCollection := range []bool{false, true} {
+		fixture := newQualifiedHTTPFixture(t)
+		expire := func() { fixture.client.Leaf.NotAfter = time.Now().Add(-time.Second) }
+		if duringCollection {
+			fixture.thermal = func(*http.Request) { expire() }
+		} else {
+			expire()
+		}
+		response := httptest.NewRecorder()
+		fixture.handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, fixture.path(), nil))
+		if response.Code == http.StatusOK || strings.Contains(response.Body.String(), "idrac_") {
+			t.Fatal("expired client received qualified samples")
+		}
+		if !duringCollection && (fixture.calls.Load() != 0 || fixture.bmcCalls.Load() != 0) {
+			t.Fatal("expired client triggered upstream access")
+		}
+	}
+}
+
+func tlsFixture(t *testing.T, write func(string, []byte) string) (*qualifiedListenerSettings, tls.Certificate, []string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "synthetic-ca"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err = x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := write("client-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	issue := func(name string, serial int64, uri string) (tls.Certificate, string, string) {
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		if uri != "" {
+			parsed, _ := url.Parse(uri)
+			cert.URIs = []*url.URL{parsed}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, cert, ca, &leafKey.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair.Leaf, _ = x509.ParseCertificate(der)
+		return pair, write(name+".pem", certPEM), write(name+"-key.pem", keyPEM)
+	}
+	_, certFile, keyFile := issue("server", 2, "")
+	client, _, _ := issue("client", 3, "spiffe://telemetry.example/collector/staging")
+	return &qualifiedListenerSettings{Listen: "127.0.0.1:9349", CertificateFile: certFile, KeyFile: keyFile, ClientCAFile: caFile, ClientURISAN: "spiffe://telemetry.example/collector/staging"}, client, []string{certFile, keyFile, caFile}
+}
+
+func secureFixtureServer(t *testing.T, f *qualifiedHTTPFixture) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(f.secure)
+	server.TLS = f.tlsConfig.Clone()
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestQualifiedTLSCallerBoundary(t *testing.T) {
+	f := newQualifiedHTTPFixture(t)
+	server := secureFixtureServer(t, f)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	for _, test := range []struct {
+		name string
+		cert []tls.Certificate
+	}{
+		{"missing", nil}, {"wrong-identity", f.tlsConfig.Certificates},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: test.cert}}
+			defer transport.CloseIdleConnections()
+			response, err := (&http.Client{Transport: transport}).Get(server.URL + f.path())
+			if err == nil {
+				response.Body.Close()
+				t.Fatal("unauthorized handshake succeeded")
+			}
+			if f.calls.Load() != 0 || f.bmcCalls.Load() != 0 {
+				t.Fatal("unauthorized caller caused reads")
+			}
+		})
+	}
+	// A valid identity signed by a different CA is also denied.
+	other := newQualifiedHTTPFixture(t)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{other.client}}}
+	defer transport.CloseIdleConnections()
+	if response, err := (&http.Client{Transport: transport}).Get(server.URL + f.path()); err == nil {
+		response.Body.Close()
+		t.Fatal("untrusted client accepted")
+	}
+	for _, h := range []http.Handler{f.raw, f.secure} {
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, httptest.NewRequest("GET", f.path(), nil))
+		if response.Code == 200 || strings.Contains(response.Body.String(), "idrac_") {
+			t.Fatal("plaintext qualified access")
+		}
+	}
+	if f.calls.Load() != 0 || f.bmcCalls.Load() != 0 {
+		t.Fatal("denied caller caused reads")
+	}
+	transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{f.client}}}
+	defer transport.CloseIdleConnections()
+	response, err := (&http.Client{Transport: transport}).Get(server.URL + f.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != 200 || !strings.Contains(string(body), "idrac_sensors_") || f.calls.Load() != 4 {
+		t.Fatalf("authorized scrape failed: %d", response.StatusCode)
+	}
+}
+
+func TestQualifiedTLSProtectedInputsAndHealth(t *testing.T) {
+	for index := 0; index < 3; index++ {
+		t.Run([]string{"certificate", "key", "client-ca"}[index], func(t *testing.T) {
+			f := newQualifiedHTTPFixture(t)
+			server := secureFixtureServer(t, f)
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{f.client}}}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			get := func(want int) {
+				t.Helper()
+				r, err := client.Get(server.URL + "/healthz")
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, r.Body)
+				r.Body.Close()
+				if r.StatusCode != want {
+					t.Fatalf("health got %d want %d", r.StatusCode, want)
+				}
+			}
+			get(200)
+			path := f.tlsFiles[index]
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(path, []byte("synthetic-replacement-secret"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			get(503) // Established keep-alive connection must still check the latch.
+			if err = os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			get(503)
+			if f.calls.Load() != 0 || f.bmcCalls.Load() != 0 {
+				t.Fatal("health touched authority or hardware")
+			}
+			response := httptest.NewRecorder()
+			f.raw.ServeHTTP(response, httptest.NewRequest("GET", "/healthz", nil))
+			if response.Code != 200 {
+				t.Fatal("raw health disabled")
+			}
+			response = httptest.NewRecorder()
+			f.handler.ServeHTTP(response, httptest.NewRequest("GET", f.path(), nil))
+			if response.Code != 503 || strings.Contains(response.Body.String(), "secret") {
+				t.Fatal("latched scrape exposed data")
+			}
+		})
+	}
+}
+
+func TestQualifiedListenerConfigurationFailsClosed(t *testing.T) {
+	for _, change := range []string{"missing-listener", "missing-targets", "missing-key", "invalid-address", "invalid-identity", "unreadable-ca"} {
+		t.Run(change, func(t *testing.T) {
+			f := newQualifiedHTTPFixture(t)
+			loaded, err := readSettings(f.configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "missing-listener":
+				loaded.QualifiedListener = nil
+			case "missing-targets":
+				loaded.Qualified = nil
+			case "missing-key":
+				loaded.QualifiedListener.KeyFile = ""
+			case "invalid-address":
+				loaded.QualifiedListener.Listen = "invalid"
+			case "invalid-identity":
+				loaded.QualifiedListener.ClientURISAN = "synthetic-secret"
+			case "unreadable-ca":
+				loaded.QualifiedListener.ClientCAFile = "/nonexistent/synthetic-secret"
+			}
+			body, err := json.Marshal(loaded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(f.configFile, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err = readSettings(f.configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = buildHandlers(loaded, time.Second); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
+				t.Fatal("unsafe configuration acceptance/error", err)
+			}
+			if f.calls.Load() != 0 || f.bmcCalls.Load() != 0 {
+				t.Fatal("invalid configuration caused calls")
+			}
+		})
+	}
+}

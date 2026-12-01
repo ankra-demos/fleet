@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -22,6 +24,12 @@ import (
 
 type qualifiedHTTPFixture struct {
 	handler                                                   http.Handler
+	raw                                                       http.Handler
+	secure                                                    http.Handler
+	tlsConfig                                                 *tls.Config
+	client                                                    tls.Certificate
+	tlsFiles                                                  []string
+	bmcCalls                                                  atomic.Int32
 	bundle                                                    qualification.Bundle
 	configFile, generationFile, tokenFile, caFile, bundleFile string
 	calls                                                     atomic.Int32
@@ -42,6 +50,7 @@ func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
 	}
 	uuid := "00000000-0000-4000-8000-000000000001"
 	hardware := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		fixture.bmcCalls.Add(1)
 		username, password, ok := request.BasicAuth()
 		if request.Method != "GET" || !ok || username != "bmc-reader" || password != "synthetic-bmc-secret" {
 			t.Error("wrong BMC authentication")
@@ -106,6 +115,9 @@ func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
 	fixture.caFile = write("api-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inventory.Certificate().Raw}))
 	caFile := write("hardware-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hardware.Certificate().Raw}))
 	settings := settings{ActiveGenerationFile: fixture.generationFile, Targets: map[string]collector.FleetTarget{"asset-a": {Endpoint: hardware.URL, Username: "bmc-reader", Password: "synthetic-bmc-secret", ReadOnlyQualified: true, CAFile: caFile, SystemPath: fixture.bundle.SystemPath, ChassisPath: fixture.bundle.ChassisPath}}, Qualified: map[string]qualifiedSettings{"asset-a": {BundleFile: fixture.bundleFile, APIEndpoint: inventory.URL, APICAFile: fixture.caFile, APITokenFile: fixture.tokenFile, MaxSampleAgeSeconds: 60}}}
+	listener, client, files := tlsFixture(t, write)
+	fixture.client, fixture.tlsFiles = client, files
+	settings.QualifiedListener = listener
 	settingsJSON, err := json.Marshal(settings)
 	if err != nil {
 		t.Fatal(err)
@@ -115,10 +127,19 @@ func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.handler, err = handler(loaded, time.Second)
+	all, err := buildHandlers(loaded, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixture.raw, fixture.secure, fixture.tlsConfig = all.raw, all.qualified, all.tls
+	fixture.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/scrape" {
+			all.raw.ServeHTTP(w, r)
+			return
+		}
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{client.Leaf}, VerifiedChains: [][]*x509.Certificate{{client.Leaf}}}
+		all.qualified.ServeHTTP(w, r)
+	})
 	return fixture
 }
 
@@ -194,10 +215,10 @@ func TestQualifiedHTTPLateFailureAndRawIndependence(t *testing.T) {
 }
 
 func TestQualifiedHTTPProtectedInputLatch(t *testing.T) {
-	for _, input := range []string{"source", "generation", "token", "trust", "bundle"} {
+	for _, input := range []string{"source", "generation", "token", "trust", "bundle", "tls-certificate", "tls-key", "tls-ca"} {
 		t.Run(input, func(t *testing.T) {
 			fixture := newQualifiedHTTPFixture(t)
-			path := map[string]string{"source": fixture.configFile, "generation": fixture.generationFile, "token": fixture.tokenFile, "trust": fixture.caFile, "bundle": fixture.bundleFile}[input]
+			path := map[string]string{"source": fixture.configFile, "generation": fixture.generationFile, "token": fixture.tokenFile, "trust": fixture.caFile, "bundle": fixture.bundleFile, "tls-certificate": fixture.tlsFiles[0], "tls-key": fixture.tlsFiles[1], "tls-ca": fixture.tlsFiles[2]}[input]
 			original, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

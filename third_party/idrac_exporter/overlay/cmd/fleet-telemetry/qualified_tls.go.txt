@@ -1,0 +1,74 @@
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
+	"net/url"
+	"strconv"
+	"time"
+
+	qualification "github.com/mrlhansen/idrac_exporter/internal/hardwarequalification"
+)
+
+type qualifiedListenerSettings struct {
+	Listen          string `json:"listen"`
+	CertificateFile string `json:"certificate_file"`
+	KeyFile         string `json:"key_file"`
+	ClientCAFile    string `json:"client_ca_file"`
+	ClientURISAN    string `json:"client_uri_san"`
+}
+
+func qualifiedClient(state tls.ConnectionState, identity string) bool {
+	if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
+		return false
+	}
+	leaf := state.PeerCertificates[0]
+	if len(leaf.URIs) != 1 || leaf.URIs[0].String() != identity {
+		return false
+	}
+	now := time.Now()
+	for _, chain := range state.VerifiedChains {
+		valid := len(chain) > 0
+		for _, certificate := range chain {
+			if now.Before(certificate.NotBefore) || !now.Before(certificate.NotAfter) {
+				valid = false
+			}
+		}
+		if valid {
+			return true
+		}
+	}
+	return false
+}
+
+func qualifiedTLS(settings *qualifiedListenerSettings, guard *qualification.Guard) (*tls.Config, error) {
+	invalid := errors.New("invalid qualified TLS configuration")
+	_, port, err := net.SplitHostPort(settings.Listen)
+	portNumber, portErr := strconv.Atoi(port)
+	identity, uriErr := url.Parse(settings.ClientURISAN)
+	if err != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || uriErr != nil || identity.Scheme == "" || identity.Host == "" || identity.User != nil || identity.RawQuery != "" || identity.Fragment != "" {
+		return nil, invalid
+	}
+	certificate, err := tls.X509KeyPair(guard.Bytes(settings.CertificateFile), guard.Bytes(settings.KeyFile))
+	if err != nil {
+		return nil, invalid
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(guard.Bytes(settings.ClientCAFile)) {
+		return nil, invalid
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{certificate}, ClientCAs: roots,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		SessionTicketsDisabled: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if !qualifiedClient(state, settings.ClientURISAN) || guard.Check() != nil {
+				return invalid
+			}
+			return nil
+		},
+	}, nil
+}

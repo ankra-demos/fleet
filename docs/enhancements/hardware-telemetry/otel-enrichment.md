@@ -74,6 +74,30 @@ certificate verification. HTTP requires a protected cluster path. The compiler
 does not establish source authentication, network placement, or endpoint-to-asset
 trust. Those remain Fleet qualification and infrastructure deployment obligations.
 
+### Authenticated qualified transport
+
+`CompileQualifiedMTLS(now, policy, snapshot, target, bundle, transport)` wraps
+the revision-bound `CompileQualified` compiler for the separate qualified HTTPS
+listener. It requires an HTTPS exporter origin and explicit `MTLS` values:
+`CAFile`, `CertFile`, `KeyFile`, and `ServerName`. The resulting Prometheus
+`tls_config` verifies the server, requires TLS 1.2 or newer, and supplies the
+dedicated scraper client certificate. Redirects remain disabled. File paths must
+be distinct, absolute, canonical literals; environment/capture interpolation is
+not accepted. ServerName must be a literal DNS name or IP address.
+
+The compiler neither reads those files nor issues certificates. Deployment must
+deliver the reviewed CA and scraper credentials with restricted permissions,
+match the source's exact allowed client URI SAN, and qualify rotation/replacement.
+These are scraper credentials, not inventory API or BMC credentials. No secret
+bytes enter the compiled receiver. The earlier `Compile` and `CompileQualified`
+functions remain unauthenticated receiver prototypes and are not deployment
+alternatives to the authenticated qualified listener.
+
+`TestCompileQualifiedMTLS` verifies explicit transport settings and rejects
+plaintext, missing/relative/ambiguous file paths, interpolation, wildcard server
+names and empty verification names. These synthetic checks are not evidence of
+live certificate issuance, Collector file access, or customer delivery.
+
 The generated metric relabel sequence:
 
 1. Removes any incoming `component` before qualification.

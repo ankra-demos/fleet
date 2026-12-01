@@ -68,8 +68,10 @@ scraper timeout above it. There is no background polling or automatic discovery.
   ID. URLs, groups, multiple selections and unconfigured IDs are not accepted.
 - Opt-in `GET /scrape/qualified?target=asset-a&revision=<bundle-sha256>`:
   inventory-owner-qualified sensor tuples with source observation timestamps.
-  This route is absent unless `qualified` is configured. No ingress authentication
-  is added by this route or its digest; use a verified protected scraper path.
+  This route is served only by the separate mTLS HTTPS listener when `qualified`
+  and `qualified_listener` are configured together, never by raw HTTP. Its digest
+  is not a credential; the validated scraper certificate and exact URI SAN
+  authorize access. See the [listener contract](../../docs/enhancements/hardware-telemetry/qualified-https.md).
 - No `/metrics`, reload endpoint, discovery output, session writes, management
   operations or default/fallback target.
 
@@ -224,10 +226,20 @@ collector. It rechecks these inputs before and after qualified collection and
 before writing its buffered HTTP body. Any observed replacement, modification,
 removal, or expired bundle latches **all qualified targets** unavailable until
 restart, even if the old contents return. There is no hot reload. Raw collection
-continues with its original startup configuration. The API reader receives only
-captured credentials in this route; the existing publisher adapter separately
-retains file-token rotation through the common reader, failing closed if that
-file becomes unavailable instead of retaining stale credentials.
+continues with its original startup configuration. The qualified route receives
+only captured credentials: **rotating its API token requires replacing/restarting
+the exporter with a complete accepted generation**. It does not reread a new
+token for the next request. An observed token change during collection rejects
+that response; restoring the old token does not clear the latch. The separate
+legacy publisher adapter supports file-token rereads through the common reader;
+that behavior does not apply to `/scrape/qualified`.
+
+`TestQualifiedHTTPProtectedInputLatch/token` rotates the token during a Thermal
+read and verifies no qualified samples escape, restoration does not recover the
+latched route, and raw collection remains independent. Stage a complete credential
+generation, quiesce the old qualified instance, then replace it and verify a fresh
+qualified scrape. Do not remove the token from the guard or automatically restart
+against an unreviewed generation to hide a rotation failure.
 
 Use an immutable versioned directory plus a separately delivered active marker.
 Create the complete generation before startup. A marker mounted through `subPath`
@@ -237,6 +249,13 @@ replacement. Observations cannot detect a change-and-restoration wholly between
 checks, nor make projected-volume propagation synchronous.
 
 ### Exact non-secret bundle
+
+Qualified scraping now requires the separate
+[authenticated HTTPS listener](../../docs/enhancements/hardware-telemetry/qualified-https.md).
+The raw HTTP listener never serves `/scrape/qualified`. Configure the dedicated
+scraper client identity and guarded server TLS files before enabling qualified
+targets; the bundle revision is not authentication. See that contract for the
+required `qualified_listener` object and authenticated latch health signal.
 
 The bundle schema is
 [`hardwarequalification.Bundle`](../../internal/hardwarequalification/bundle.go).
