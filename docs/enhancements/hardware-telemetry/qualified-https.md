@@ -43,34 +43,32 @@ PKI issuance, file delivery, server DNS identity, firewall restrictions, and
 collector scheduling remain deployment-owner responsibilities.
 
 TLS certificate, key, and client CA files join the existing protected-input guard
-alongside the source JSON, generation marker, qualification, inventory credentials
-and trust. They must be restricted regular files (no group write/execute or other
+alongside the source JSON, static assignment, and configured BMC CA. They must be restricted regular files (no group write/execute or other
 permissions, at most 2 MiB). Changes detected before, during, or after a scrape
 permanently close qualified publishing for that process, including requests on an
 already authenticated keep-alive connection. Restoring bytes does not reopen it.
 Rotation requires reviewed replacement inputs and an explicit process restart;
 there is no file watcher or automatic reload. Authentication rejection occurs
-before inventory or hardware access. Errors expose fixed messages, and server
+before hardware access. Errors expose fixed messages, and server
 handshake logging is suppressed so certificate identities and configuration data
 are not logged.
 
 The HTTPS `/healthz` requires the same client identity and returns 503 on existing
-connections after a protected-input latch closes, without querying inventory or
-hardware. New TLS handshakes fail once the latch closes. A 200 only
-means the protected inputs remain unchanged: it does not certify fresh authority,
-bundle validity, hardware readiness, or the success of the next scrape. Raw HTTP
+connections after a protected-input latch closes, without querying hardware. New TLS handshakes fail once the latch closes. A 200 only
+means the protected inputs remain unchanged: it does not certify ownership freshness,
+hardware readiness, or the success of the next scrape. Raw HTTP
 `/healthz` remains a separate process signal and raw collection remains available.
 
 Raw and qualified requests share a target collector and intentionally reject
 overlap rather than queue it. A competing qualified request returns 503; an
 operator collection cannot return sensor samples while qualified collection owns
 the target. Offset operator and receiver schedules and leave room for the whole
-scrape deadline. Cancellation still reaches inventory and BMC HTTP requests, and
+scrape deadline. Cancellation still reaches BMC HTTP requests, and
 cancelled or partially verified batches never emit qualified metrics. No health
 response or overlap rejection clears the qualification latch.
 
 Validate using the pinned-module build helper described in the collector overlay.
-Tests use synthetic HTTPS inventory and hardware servers and ephemeral test PKI;
+Tests use synthetic HTTPS hardware servers and ephemeral test PKI;
 they cover missing, untrusted, and wrong-identity clients, authorized scraping,
 raw-listener isolation, in-flight protected TLS changes, persistent latching,
 keep-alive health, cancellation, and overlap. No live BMC access is needed.

@@ -23,18 +23,16 @@ import (
 )
 
 type qualifiedHTTPFixture struct {
-	handler                                                   http.Handler
-	raw                                                       http.Handler
-	secure                                                    http.Handler
-	tlsConfig                                                 *tls.Config
-	client                                                    tls.Certificate
-	tlsFiles                                                  []string
-	bmcCalls                                                  atomic.Int32
-	bundle                                                    qualification.Bundle
-	configFile, generationFile, tokenFile, caFile, bundleFile string
-	calls                                                     atomic.Int32
-	changeRevision                                            atomic.Bool
-	thermal                                                   func(*http.Request)
+	handler                            http.Handler
+	raw                                http.Handler
+	secure                             http.Handler
+	tlsConfig                          *tls.Config
+	client                             tls.Certificate
+	tlsFiles                           []string
+	bmcCalls                           atomic.Int32
+	assignment                         qualification.Assignment
+	configFile, caFile, assignmentFile string
+	thermal                            func(*http.Request)
 }
 
 func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
@@ -83,38 +81,15 @@ func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
 		}
 	}))
 	t.Cleanup(hardware.Close)
-	inventory := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		call := fixture.calls.Add(1)
-		if request.Method != "GET" || request.Header.Get("Authorization") != "Bearer synthetic-api-token" {
-			t.Error("wrong inventory authentication")
-		}
-		metadata := qualification.Metadata{Name: "owner", UID: "project-1", ResourceVersion: "1"}
-		switch request.URL.Path {
-		case "/apis/resourcemanager.miloapis.com/v1alpha1/projects/owner":
-		case "/apis/resourcemanager.miloapis.com/v1alpha1/projects/owner/control-plane/apis/fleet.datumapis.com/v1alpha1/namespaces/inventory/devices/server-1":
-			metadata.Name, metadata.Namespace, metadata.UID = "server-1", "inventory", "device-1"
-		default:
-			t.Error("unexpected API path")
-			http.NotFound(writer, request)
-			return
-		}
-		if fixture.changeRevision.Load() && call%4 == 0 {
-			metadata.ResourceVersion = "new-revision"
-		}
-		json.NewEncoder(writer).Encode(map[string]any{"metadata": metadata, "spec": map[string]any{"identity": map[string]string{"systemUUID": uuid}}})
-	}))
-	t.Cleanup(inventory.Close)
-	fixture.bundle = qualification.Bundle{Target: "asset-a", ProjectAuthority: strings.TrimPrefix(inventory.URL, "https://"), Project: "owner", ProjectUID: "project-1", ProjectRevision: "1", Namespace: "inventory", Device: "server-1", DeviceUID: "device-1", DeviceRevision: "1", PhysicalID: "asset-a", SystemUUID: uuid, Endpoint: hardware.URL, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self", ThermalPath: "/redfish/v1/Chassis/Self/Thermal", QualifiedAt: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Hour), EvidenceRef: "reviewed", Sensors: []qualification.SensorMapping{{Family: qualification.FanFamily, Component: 0, ID: "fan-1", Name: "Fan", Units: "rpm"}, {Family: qualification.TemperatureFamily, Component: 1, ID: "temp-1", Name: "Inlet", Units: "celsius"}}}
-	bundleJSON, err := json.Marshal(fixture.bundle)
+	fixture.assignment = qualification.Assignment{Target: "asset-a", ProjectAuthority: "control-plane.example.invalid", Project: "owner", ProjectUID: "project-1", Namespace: "inventory", Device: "server-1", DeviceUID: "device-1", PhysicalID: "asset-a", SystemUUID: uuid, Endpoint: hardware.URL, SystemPath: "/redfish/v1/Systems/Self", ChassisPath: "/redfish/v1/Chassis/Self", ThermalPath: "/redfish/v1/Chassis/Self/Thermal", Sensors: []qualification.SensorMapping{{Family: qualification.FanFamily, Component: 0, ID: "fan-1", Name: "Fan", Units: "rpm"}, {Family: qualification.TemperatureFamily, Component: 1, ID: "temp-1", Name: "Inlet", Units: "celsius"}}}
+	assignmentJSON, err := json.Marshal(fixture.assignment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.bundleFile = write("bundle.json", bundleJSON)
-	fixture.generationFile = write("active-generation", []byte("generation-one\n"))
-	fixture.tokenFile = write("api-token", []byte("synthetic-api-token\n"))
-	fixture.caFile = write("api-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inventory.Certificate().Raw}))
+	fixture.assignmentFile = write("assignment.json", assignmentJSON)
 	caFile := write("hardware-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hardware.Certificate().Raw}))
-	settings := settings{ActiveGenerationFile: fixture.generationFile, Targets: map[string]collector.FleetTarget{"asset-a": {Endpoint: hardware.URL, Username: "bmc-reader", Password: "synthetic-bmc-secret", ReadOnlyQualified: true, CAFile: caFile, SystemPath: fixture.bundle.SystemPath, ChassisPath: fixture.bundle.ChassisPath}}, Qualified: map[string]qualifiedSettings{"asset-a": {BundleFile: fixture.bundleFile, APIEndpoint: inventory.URL, APICAFile: fixture.caFile, APITokenFile: fixture.tokenFile, MaxSampleAgeSeconds: 60}}}
+	fixture.caFile = caFile
+	settings := settings{Targets: map[string]collector.FleetTarget{"asset-a": {Endpoint: hardware.URL, Username: "bmc-reader", Password: "synthetic-bmc-secret", ReadOnlyQualified: true, CAFile: caFile, SystemPath: fixture.assignment.SystemPath, ChassisPath: fixture.assignment.ChassisPath}}, Qualified: map[string]qualifiedSettings{"asset-a": {AssignmentFile: fixture.assignmentFile, MaxSampleAgeSeconds: 60}}}
 	listener, client, files := tlsFixture(t, write)
 	fixture.client, fixture.tlsFiles = client, files
 	settings.QualifiedListener = listener
@@ -144,27 +119,27 @@ func newQualifiedHTTPFixture(t *testing.T) *qualifiedHTTPFixture {
 }
 
 func (fixture *qualifiedHTTPFixture) path() string {
-	return "/scrape/qualified?" + url.Values{"target": {fixture.bundle.Target}, "revision": {fixture.bundle.Revision()}}.Encode()
+	return "/scrape/qualified?" + url.Values{"target": {fixture.assignment.Target}, "revision": {fixture.assignment.Revision()}}.Encode()
 }
 
 func TestQualifiedHTTPExactSelectionAndTimestamp(t *testing.T) {
 	fixture := newQualifiedHTTPFixture(t)
-	for _, path := range []string{"/scrape/qualified", "/scrape/qualified?target=asset-a", "/scrape/qualified?target=asset-a&revision=unknown", fixture.path() + "&revision=other", fixture.path() + "&extra=1", "/scrape/qualified?target=other&revision=" + fixture.bundle.Revision()} {
+	for _, path := range []string{"/scrape/qualified", "/scrape/qualified?target=asset-a", "/scrape/qualified?target=asset-a&revision=unknown", fixture.path() + "&revision=other", fixture.path() + "&extra=1", "/scrape/qualified?target=other&revision=" + fixture.assignment.Revision()} {
 		response := httptest.NewRecorder()
 		fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
-		if response.Code == 200 || strings.Contains(response.Body.String(), "idrac_") || fixture.calls.Load() != 0 {
+		if response.Code == 200 || strings.Contains(response.Body.String(), "idrac_") || fixture.bmcCalls.Load() != 0 {
 			t.Fatal("unsafe selection", path, response.Code)
 		}
 	}
 	response := httptest.NewRecorder()
 	fixture.handler.ServeHTTP(response, httptest.NewRequest("POST", fixture.path(), nil))
-	if response.Code != 405 || fixture.calls.Load() != 0 {
+	if response.Code != 405 || fixture.bmcCalls.Load() != 0 {
 		t.Fatal("method accepted")
 	}
 	start := time.Now()
 	response = httptest.NewRecorder()
 	fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
-	if response.Code != 200 || fixture.calls.Load() != 4 {
+	if response.Code != 200 {
 		t.Fatalf("qualified response %d %s", response.Code, response.Body.String())
 	}
 	body := response.Body.String()
@@ -193,32 +168,11 @@ func TestQualifiedHTTPExactSelectionAndTimestamp(t *testing.T) {
 	}
 }
 
-func TestQualifiedHTTPLateFailureAndRawIndependence(t *testing.T) {
-	fixture := newQualifiedHTTPFixture(t)
-	fixture.changeRevision.Store(true)
-	response := httptest.NewRecorder()
-	fixture.handler.ServeHTTP(response, httptest.NewRequest("GET", fixture.path(), nil))
-	if response.Code != 503 || strings.Contains(response.Body.String(), "idrac_") || fixture.calls.Load() != 4 {
-		t.Fatal("partial qualified body", response.Body.String())
-	}
-	raw := httptest.NewRecorder()
-	fixture.handler.ServeHTTP(raw, httptest.NewRequest("GET", "/scrape?target=asset-a", nil))
-	if raw.Code != 200 || !strings.Contains(raw.Body.String(), "idrac_sensors_fan_speed") {
-		t.Fatal("inventory failure blocked raw")
-	}
-	fixture.changeRevision.Store(false)
-	recovered := httptest.NewRecorder()
-	fixture.handler.ServeHTTP(recovered, httptest.NewRequest("GET", fixture.path(), nil))
-	if recovered.Code != 200 {
-		t.Fatal("transient failure did not recover")
-	}
-}
-
 func TestQualifiedHTTPProtectedInputLatch(t *testing.T) {
-	for _, input := range []string{"source", "generation", "token", "trust", "bundle", "tls-certificate", "tls-key", "tls-ca"} {
+	for _, input := range []string{"source", "trust", "assignment", "tls-certificate", "tls-key", "tls-ca"} {
 		t.Run(input, func(t *testing.T) {
 			fixture := newQualifiedHTTPFixture(t)
-			path := map[string]string{"source": fixture.configFile, "generation": fixture.generationFile, "token": fixture.tokenFile, "trust": fixture.caFile, "bundle": fixture.bundleFile, "tls-certificate": fixture.tlsFiles[0], "tls-key": fixture.tlsFiles[1], "tls-ca": fixture.tlsFiles[2]}[input]
+			path := map[string]string{"source": fixture.configFile, "trust": fixture.caFile, "assignment": fixture.assignmentFile, "tls-certificate": fixture.tlsFiles[0], "tls-key": fixture.tlsFiles[1], "tls-ca": fixture.tlsFiles[2]}[input]
 			original, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -278,5 +232,41 @@ func TestQualifiedHTTPCancellationAndConcurrency(t *testing.T) {
 	<-done
 	if response.Code != 503 || strings.Contains(response.Body.String(), "idrac_") {
 		t.Fatal("cancelled response committed")
+	}
+}
+
+func TestQualifiedRejectsLegacyLeaseAndAPIConfiguration(t *testing.T) {
+	for _, field := range []string{"active_generation_file", "api_endpoint", "bundle_file", "expiresAt", "qualifiedAt", "projectRevision"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newQualifiedHTTPFixture(t)
+			filename := fixture.configFile
+			var document map[string]any
+			if field == "expiresAt" || field == "qualifiedAt" || field == "projectRevision" {
+				filename = fixture.assignmentFile
+			}
+			original, err := os.ReadFile(filename)
+			if err != nil || json.Unmarshal(original, &document) != nil {
+				t.Fatal("read fixture", err)
+			}
+			if field == "api_endpoint" || field == "bundle_file" {
+				document["qualified"].(map[string]any)["asset-a"].(map[string]any)[field] = "obsolete"
+			} else {
+				document[field] = "obsolete"
+			}
+			body, _ := json.Marshal(document)
+			if err := os.WriteFile(filename, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := readSettings(fixture.configFile)
+			if err == nil {
+				_, err = buildHandlers(loaded, time.Second)
+			}
+			if err == nil {
+				t.Fatal("legacy authority setting accepted")
+			}
+			if fixture.bmcCalls.Load() != 0 {
+				t.Fatal("invalid startup contacted hardware")
+			}
+		})
 	}
 }

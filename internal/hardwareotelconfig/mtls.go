@@ -7,9 +7,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"time"
 
-	projection "go.datum.net/fleet/internal/devicehardwaremetrics"
 	qualification "go.datum.net/fleet/internal/hardwarequalification"
 )
 
@@ -20,8 +18,28 @@ type MTLS struct {
 	ServerName string `json:"server_name"`
 }
 
-func CompileQualifiedMTLS(now time.Time, policy projection.Policy, snapshot projection.Snapshot, target Target, bundle qualification.Bundle, transport MTLS) ([]byte, error) {
-	endpoint, err := url.Parse(target.ExporterURL)
+// CompileAssignmentMTLS compiles trusted static control-plane configuration.
+// No inventory observation, current time, expiry, or ownership lease is required.
+func CompileAssignmentMTLS(assignment qualification.Assignment, exporterURL string, transport MTLS) ([]byte, error) {
+	if assignment.Validate() != nil {
+		return nil, ErrInvalid
+	}
+	sensors := make([]Sensor, 0, len(assignment.Sensors))
+	for _, sensor := range assignment.Sensors {
+		if !safeSource(sensor.ID, false) || !safeSource(sensor.Name, false) || !safeSource(sensor.Context, true) {
+			return nil, ErrInvalid
+		}
+		sensors = append(sensors, Sensor{Family: sensor.Family, Component: sensor.Component, ID: sensor.ID, Name: sensor.Name, Units: sensor.Units, Context: sensor.Context})
+	}
+	content, err := render(exporterURL, assignment.Target, assignment.Revision(), assignment.Project, assignment.ProjectUID, assignment.ProjectAuthority, assignment.Device, assignment.DeviceUID, sensors)
+	if err != nil {
+		return nil, err
+	}
+	return withMTLS(content, exporterURL, transport)
+}
+
+func withMTLS(content []byte, exporterURL string, transport MTLS) ([]byte, error) {
+	endpoint, err := url.Parse(exporterURL)
 	if err != nil || endpoint.Scheme != "https" {
 		return nil, ErrInvalid
 	}
@@ -35,10 +53,6 @@ func CompileQualifiedMTLS(now time.Time, policy projection.Policy, snapshot proj
 	}
 	if !validServerName(transport.ServerName) {
 		return nil, ErrInvalid
-	}
-	content, err := CompileQualified(now, policy, snapshot, target, bundle)
-	if err != nil {
-		return nil, err
 	}
 	var document struct {
 		Receivers map[string]struct {

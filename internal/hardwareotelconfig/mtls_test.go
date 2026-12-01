@@ -5,11 +5,12 @@ import (
 	"testing"
 )
 
-func TestCompileQualifiedMTLS(t *testing.T) {
-	now, policy, snapshot, target, bundle := qualifiedFixture()
+func TestCompileAssignmentMTLS(t *testing.T) {
+	assignment := assignmentFixture()
+	target := Target{}
 	target.ExporterURL = "https://exporter.example.invalid:9448"
 	transport := MTLS{CAFile: "/run/scraper/ca.pem", CertFile: "/run/scraper/client.crt", KeyFile: "/run/scraper/client.key", ServerName: "exporter.example.invalid"}
-	content, err := CompileQualifiedMTLS(now, policy, snapshot, target, bundle, transport)
+	content, err := CompileAssignmentMTLS(assignment, target.ExporterURL, transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,7 @@ func TestCompileQualifiedMTLS(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			candidate, config := target, transport
 			mutate(&candidate, &config)
-			if output, err := CompileQualifiedMTLS(now, policy, snapshot, candidate, bundle, config); err == nil || output != nil {
+			if output, err := CompileAssignmentMTLS(assignment, candidate.ExporterURL, config); err == nil || output != nil {
 				t.Fatal("invalid TLS configuration accepted")
 			}
 		})

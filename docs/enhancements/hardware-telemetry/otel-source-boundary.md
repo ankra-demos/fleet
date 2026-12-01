@@ -1,5 +1,12 @@
 # Source boundary for Collector-based hardware telemetry
 
+> **Superseded qualified-path design:** The current exporter uses
+> [trusted static assignments](trusted-assignment.md). It has no inventory reads,
+> bundle expiry, or active-generation marker. The authority/lease requirements
+> and old qualified compiler APIs below are historical, not current rollout
+> requirements. Standalone publisher contracts remain separate.
+
+
 Status: **design rationale with a synthetically tested implementation**. The
 [exporter contract](../../../third_party/idrac_exporter/README.md#opt-in-inventory-owner-source-boundary)
 documents the implemented qualified endpoint, shared reader, UUID checks,

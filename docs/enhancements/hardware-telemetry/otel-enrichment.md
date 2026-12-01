@@ -1,5 +1,12 @@
 # Collector-based Device hardware enrichment
 
+> **Superseded qualified-path design:** The current exporter uses
+> [trusted static assignments](trusted-assignment.md). It has no inventory reads,
+> bundle expiry, or active-generation marker. The authority/lease requirements
+> and old qualified compiler APIs below are historical, not current rollout
+> requirements. Standalone publisher contracts remain separate.
+
+
 Status: **receiver configuration and opt-in source qualification with synthetic
 tests; not an enabled customer pipeline**. The
 [source contract](../../../third_party/idrac_exporter/README.md#opt-in-inventory-owner-source-boundary)

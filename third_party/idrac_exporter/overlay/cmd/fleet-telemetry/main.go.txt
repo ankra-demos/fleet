@@ -23,13 +23,12 @@ import (
 )
 
 type settings struct {
-	QualifiedListener    *qualifiedListenerSettings       `json:"qualified_listener,omitempty"`
-	Targets              map[string]collector.FleetTarget `json:"targets"`
-	Qualified            map[string]qualifiedSettings     `json:"qualified,omitempty"`
-	ActiveGenerationFile string                           `json:"active_generation_file,omitempty"`
-	filename             string
-	body                 []byte
-	loadedCA             map[string][]byte
+	QualifiedListener *qualifiedListenerSettings       `json:"qualified_listener,omitempty"`
+	Targets           map[string]collector.FleetTarget `json:"targets"`
+	Qualified         map[string]qualifiedSettings     `json:"qualified,omitempty"`
+	filename          string
+	body              []byte
+	loadedCA          map[string][]byte
 }
 
 func readSettings(filename string) (settings, error) {
