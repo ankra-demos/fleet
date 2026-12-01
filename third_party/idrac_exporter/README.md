@@ -36,6 +36,18 @@ upstream's internal packages; the helper and Dockerfile materialize ordinary
 `.go` sources inside the upstream module. To format changes, run `gofmt -w` on
 the changed `.go.txt` files. No Fleet module dependency changes are needed.
 
+Both builds also stage the canonical standard-library-only
+[`internal/hardwarequalification`](../../internal/hardwarequalification/validation.go)
+sources and tests, without rewriting their imports. Build-time dependency checks
+reject nonstandard dependencies in that package. Fleet's existing publisher uses
+the same exact-GET reader; its projection retains product naming/labels over the
+same validator. The upstream overlay never imports Fleet's module. Run the Fleet
+side regression checks with:
+
+```sh
+go test -race ./internal/hardwarequalification ./internal/devicehardwaremetrics ./internal/devicehardwarepublisher
+```
+
 ## Runtime contract
 
 Entrypoint: `/fleet-hardware-telemetry`. Flags:
@@ -54,6 +66,10 @@ scraper timeout above it. There is no background polling or automatic discovery.
 - `GET /healthz`: process health only, never BMC or hardware readiness.
 - `GET /scrape?target=asset-a`: Prometheus text for one exact configured opaque
   ID. URLs, groups, multiple selections and unconfigured IDs are not accepted.
+- Opt-in `GET /scrape/qualified?target=asset-a&revision=<bundle-sha256>`:
+  inventory-owner-qualified sensor tuples with source observation timestamps.
+  This route is absent unless `qualified` is configured. No ingress authentication
+  is added by this route or its digest; use a verified protected scraper path.
 - No `/metrics`, reload endpoint, discovery output, session writes, management
   operations or default/fallback target.
 
@@ -158,3 +174,170 @@ configuration permissions and error/label filtering. No test contacts hardware.
 Container execution, real read-only credentials, the platform ingestion path,
 tenant attribution/isolation and live sensor comparison are deployment-owner
 acceptance work, not established by these unit tests.
+
+## Opt-in inventory-owner source boundary
+
+The qualified source path is implemented in this same binary and covered by
+synthetic tests, not live hardware qualification or rollout approval. The
+[source-boundary design](../../docs/enhancements/hardware-telemetry/otel-source-boundary.md)
+describes its rationale and observational limitations. Initial live acceptance,
+if separately authorized, is **srv3 only**. Raw `/scrape` remains operator-only,
+has no inventory dependency, retains its original diagnostics and implicit scrape
+timestamps, and is never used as fallback for qualified output.
+
+Add these fields alongside `targets` in the source JSON configuration:
+
+```json
+{
+  "active_generation_file": "/run/telemetry/active-generation",
+  "qualified": {
+    "asset-a": {
+      "bundle_file": "/run/telemetry/generation-one/qualification.json",
+      "api_endpoint": "https://api.example.invalid",
+      "api_ca_file": "/run/telemetry/generation-one/api-ca.pem",
+      "api_token_file": "/run/telemetry/generation-one/api-token",
+      "max_sample_age_seconds": 60
+    }
+  }
+}
+```
+
+`qualified` keys must already exist in `targets`. `api_endpoint` is a root HTTPS
+origin whose host, including any explicit port, equals `projectAuthority` below.
+CA trust and hostname verification are mandatory for inventory. Use exactly one
+API credential mode: `api_token_file`, or both `api_certificate_file` and
+`api_key_file` (PEM client certificate/key). These are distinct from BMC Basic
+credentials; no kubeconfig parser, executable auth, proxy inheritance, redirects,
+discovery, list/watch, or write requests exist in the source reader. Its response
+limit is 2 MiB and each request shares the request-derived scrape deadline.
+`max_sample_age_seconds` is explicit, 1–600, and must match the approved freshness
+policy; the limit is not a recommendation to widen that policy.
+
+The marker's value is a nonempty opaque operator-issued generation identifier,
+for example `generation-one\n`, **not** a filename, reload instruction, or bundle
+digest. At startup the binary captures all exact bytes, file identities, modes,
+and modification times for the source JSON, marker, bundle, referenced BMC CA,
+and API CA/certificate/key/token files. Qualified startup requires restricted
+regular files (no other-user permissions or group write; typically `0600` or
+`0640`), at most 2 MiB each. BMC CA bytes must match those used to create the raw
+collector. It rechecks these inputs before and after qualified collection and
+before writing its buffered HTTP body. Any observed replacement, modification,
+removal, or expired bundle latches **all qualified targets** unavailable until
+restart, even if the old contents return. There is no hot reload. Raw collection
+continues with its original startup configuration. The API reader receives only
+captured credentials in this route; the existing publisher adapter separately
+retains file-token rotation through the common reader, failing closed if that
+file becomes unavailable instead of retaining stale credentials.
+
+Use an immutable versioned directory plus a separately delivered active marker.
+Create the complete generation before startup. A marker mounted through `subPath`
+or another immutable object cannot revoke an old process by changing a different
+object. Remove/quiesce old qualified instances and scrape reachability before
+replacement. Observations cannot detect a change-and-restoration wholly between
+checks, nor make projected-volume propagation synchronous.
+
+### Exact non-secret bundle
+
+The bundle schema is
+[`hardwarequalification.Bundle`](../../internal/hardwarequalification/bundle.go).
+This synthetic example is deliberately expired and must not be activated:
+
+```json
+{
+  "target": "asset-a",
+  "projectAuthority": "api.example.invalid",
+  "project": "owner",
+  "projectUID": "project-1",
+  "projectRevision": "1",
+  "namespace": "inventory",
+  "device": "server-1",
+  "deviceUID": "device-1",
+  "deviceRevision": "2",
+  "physicalID": "asset-a",
+  "systemUUID": "00000000-0000-4000-8000-000000000001",
+  "endpoint": "https://bmc.example.invalid:443",
+  "systemPath": "/redfish/v1/Systems/Self",
+  "chassisPath": "/redfish/v1/Chassis/Self",
+  "thermalPath": "/redfish/v1/Chassis/Self/Thermal",
+  "qualifiedAt": "2026-01-01T00:00:00Z",
+  "expiresAt": "2026-01-02T00:00:00Z",
+  "evidenceRef": "reviewed-physical-sensor-and-trust-qualification-1",
+  "sensors": [
+    {"family":"idrac_sensors_fan_speed","component":0,"id":"fan-1","name":"Fan","units":"rpm","context":""},
+    {"family":"idrac_sensors_temperature","component":1,"id":"temp-1","name":"Inlet","units":"celsius","context":""}
+  ]
+}
+```
+
+Call `Bundle.Validate(now)` then `Bundle.Revision()`. The revision is lowercase
+hex SHA-256 of `json.Marshal(Bundle)` using the struct's field order, explicit
+empty fields, and Go's time encoding, not the original file's whitespace or a
+password-derived hash. Sensors must be strictly sorted by `family + NUL + id`;
+duplicate family/ID and family/component identities are forbidden. Components
+must be explicit, including zero. Sensor names/context/unit tuples are exact.
+The source and Collector owner must use the same struct/revision rather than
+independently hash arbitrary JSON. No BMC endpoint, UUID, physical identity,
+evidence reference, or credentials belong in Collector labels; only the digest
+is needed for source selection. The evidence reference covers operator approval
+of the physical System/Chassis/Thermal mapping, sensor units/missingness, and
+source trust configuration. A digest does not authenticate that approval.
+
+Project/Device `Revision` fields pin exact expected Kubernetes resourceVersions.
+Every scrape performs uncached Project and scoped Device GETs before hardware
+work and again after all sensor observations, requiring names, namespace, UIDs,
+resourceVersions, no deletion, and matching inventory `spec.identity.systemUUID`.
+Even unrelated inventory edits suppress output until the operator renders a new
+bundle and matching Collector configuration. The root Project path is
+`/apis/resourcemanager.miloapis.com/v1alpha1/projects/{project}`; the Device path is
+that path plus
+`/control-plane/apis/fleet.datumapis.com/v1alpha1/namespaces/{namespace}/devices/{device}`.
+
+The selected live System UUID is checked before and after thermal reads. Only
+canonical nonzero UUIDs are accepted; the BMC may vary hexadecimal letter case,
+but there is no byte-order, serial, hostname, or address fallback. Inventory and
+bundle UUIDs must be lowercase. Initially only a single advertised System is
+supported. Present System→Chassis and Chassis→ComputerSystems associations must
+be unambiguous and match the approved paths; absent associations rely on the
+explicit operator-qualified mapping, not inferred physical affinity. Thermal
+must resolve to the exact approved path. Unexpected/duplicate sensor identities
+or changed tuples fail the whole qualified batch. Missing/disabled/null values
+are absent, actual zero and negative Celsius survive, and negative RPM/nonfinite
+values are omitted. Raw coverage diagnostics are not customer admission gates.
+
+### Output and residual limits
+
+Only `idrac_sensors_fan_speed` and `idrac_sensors_temperature`, with their raw
+qualified tuples, are emitted. A stock Collector alone assigns the final names,
+components and seven product labels. The shared validator enforces authority,
+mapping, sample age and evidence ordering without formatting product output.
+Both routes share the nonblocking per-target BMC gate, not cached observations.
+Cancelled, overlapping, failed-authority and invalidated qualified requests
+produce bounded errors with **no metric bytes**; a late failure cannot expose a
+partial sensor response. The raw route does not become a customer escape hatch.
+
+Every returned sensor includes an explicit millisecond timestamp from successful
+decoding/validation of its Thermal response. This is **source observation time,
+not BMC measurement time**. Validation uses that serialized instant, strictly
+after both session start and qualification time, never future/stale, and no later
+than every final inventory observation. Equality caused by millisecond truncation
+omits the sample; no artificial time increment or backfill is applied. Expiry,
+sample age, request cancellation and protected inputs are rechecked after HTTP
+formatting. One legacy Thermal response is supported; all its sensors share its
+observation instant. Other sensor APIs are not silently treated as equivalent.
+
+Independent inventory GETs, BMC reads, file checks and output are not a
+transaction. Changes after the final check remain possible; resourceVersions
+are not ownership leases/epochs. No new fencing protocol is claimed. Accepted
+samples subsequently queued by the Collector retain their original attribution
+and timestamp; they are neither reauthorized at dequeue nor relabeled to a new
+owner. Bound retention operationally. Historical Project-name authorization and
+strict revocation remain separate unresolved concerns.
+
+Synthetic coverage includes exact authenticated API paths, certificate/token
+transport, root/UID/deletion/namespace/revision failures, malformed/trailing/
+oversized bodies, redirects and deadlines; live UUID and association mismatch;
+raw independence; late HTTP failures without partial sensor bytes; protected-file
+invalidation/restoration; sensor tuple ambiguity/missingness; explicit timestamp
+precision; cancellation and concurrent raw/qualified scrapes. These tests do not
+establish live srv3 qualification, authenticated ingress, production Collector
+acceptance, image deployment, or end-to-end customer query isolation.

@@ -1,0 +1,310 @@
+package collector
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	qualification "github.com/mrlhansen/idrac_exporter/internal/hardwarequalification"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+)
+
+type fleetRoundTripper func(*http.Request) (*http.Response, error)
+
+func (roundtrip fleetRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return roundtrip(request)
+}
+
+type qualifiedFixture struct {
+	collector  *FleetCollector
+	bundle     qualification.Bundle
+	reader     *qualification.AuthorityReader
+	guard      *qualification.Guard
+	responses  map[string]string
+	generation string
+	calls      atomic.Int32
+	mutate     func(int32, *qualification.Metadata, *string)
+}
+
+func newQualifiedFixture(t *testing.T) *qualifiedFixture {
+	t.Helper()
+	source, _, responses := fleetFixture(t)
+	now := time.Now()
+	bundle := qualification.Bundle{Target: "asset-a", Project: "owner", ProjectUID: "project-1", ProjectRevision: "1", Namespace: "inventory", Device: "server-1", DeviceUID: "device-1", DeviceRevision: "1", PhysicalID: "asset-a", SystemUUID: "00000000-0000-4000-8000-000000000001", Endpoint: source.target.Endpoint, SystemPath: source.target.SystemPath, ChassisPath: source.target.ChassisPath, ThermalPath: "/redfish/v1/Chassis/Self/Thermal", QualifiedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), EvidenceRef: "reviewed-1", Sensors: []qualification.SensorMapping{{Family: qualification.FanFamily, ID: "fan-1", Name: "Fan", Units: "rpm", Component: 0}, {Family: qualification.TemperatureFamily, ID: "temp-1", Name: "Inlet", Units: "celsius", Component: 1}}}
+	responses[bundle.SystemPath] = `{"UUID":"` + bundle.SystemUUID + `","Status":{"Health":"OK"}}`
+	original := source.client.Transport
+	source.client.Transport = fleetRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == bundle.ThermalPath {
+			timer := time.NewTimer(2 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+		}
+		return original.RoundTrip(request)
+	})
+	fixture := &qualifiedFixture{collector: source, bundle: bundle, responses: responses, generation: filepath.Join(t.TempDir(), "generation")}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		call := fixture.calls.Add(1)
+		if request.Method != "GET" || request.Header.Get("Authorization") != "Bearer synthetic-reader" {
+			t.Error("wrong API authentication")
+		}
+		metadata := qualification.Metadata{Name: bundle.Project, UID: bundle.ProjectUID, ResourceVersion: "1"}
+		uuid := bundle.SystemUUID
+		if strings.Contains(request.URL.Path, "/devices/") {
+			metadata.Name, metadata.UID, metadata.Namespace = bundle.Device, bundle.DeviceUID, bundle.Namespace
+		}
+		if fixture.mutate != nil {
+			fixture.mutate(call, &metadata, &uuid)
+		}
+		json.NewEncoder(writer).Encode(map[string]any{"metadata": metadata, "spec": map[string]any{"identity": map[string]string{"systemUUID": uuid}}})
+	}))
+	t.Cleanup(server.Close)
+	fixture.bundle.ProjectAuthority = strings.TrimPrefix(server.URL, "https://")
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	reader, err := qualification.NewAuthorityReader(qualification.TransportConfig{Endpoint: server.URL, Authority: fixture.bundle.ProjectAuthority, CA: ca, BearerToken: "synthetic-reader", Timeout: time.Second, MaxResponseBytes: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reader.Close)
+	fixture.reader = reader
+	if err = os.WriteFile(fixture.generation, []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.guard, err = qualification.NewGuard([]string{fixture.generation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture
+}
+
+func (fixture *qualifiedFixture) collect(ctx context.Context) ([]prometheus.Metric, error) {
+	return fixture.collector.CollectQualified(ctx, fixture.bundle, fixture.reader, fixture.guard, time.Minute)
+}
+
+func TestFleetQualifiedTimestampsAndIsolation(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	start := time.Now()
+	metrics, err := fixture.collect(context.Background())
+	if err != nil || len(metrics) != 2 || fixture.calls.Load() != 4 {
+		t.Fatalf("collect: %d %v calls=%d", len(metrics), err, fixture.calls.Load())
+	}
+	for _, metric := range metrics {
+		value := &dto.Metric{}
+		if err = metric.Write(value); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.UnixMilli(value.GetTimestampMs())
+		if value.TimestampMs == nil || !stamp.After(start) || stamp.After(time.Now()) {
+			t.Fatal("missing source observation timestamp", stamp, start)
+		}
+		for _, label := range value.Label {
+			if label.GetName() == "device" || label.GetName() == "project_uid" {
+				t.Fatal("source assigned product labels")
+			}
+		}
+		if value.GetGauge().GetValue() != 0 && value.GetGauge().GetValue() != -5 {
+			t.Fatal("value changed")
+		}
+	}
+	raw := fleetGather(t, fixture.collector)
+	if !strings.Contains(raw, "fleet_hardware_collection_success 1") {
+		t.Fatal("raw collection changed")
+	}
+}
+
+func TestFleetQualifiedLateFailuresNoMetrics(t *testing.T) {
+	for _, scenario := range []string{"project revision", "device revision", "owner uid", "inventory uuid", "missing inventory uuid", "config change", "uuid change", "initial uuid", "unexpected sensor", "tuple change", "duplicate", "thermal path", "association", "multi system"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture := newQualifiedFixture(t)
+			fixture.mutate = func(call int32, metadata *qualification.Metadata, uuid *string) {
+				if scenario == "missing inventory uuid" {
+					*uuid = ""
+				}
+				if call < 3 {
+					return
+				}
+				switch scenario {
+				case "project revision":
+					if call == 3 {
+						metadata.ResourceVersion = "2"
+					}
+				case "device revision":
+					if call == 4 {
+						metadata.ResourceVersion = "2"
+					}
+				case "owner uid":
+					if call == 3 {
+						metadata.UID = "other"
+					}
+				case "inventory uuid":
+					if call == 4 {
+						*uuid = "00000000-0000-4000-8000-000000000002"
+					}
+				case "config change":
+					if call == 3 {
+						if err := os.WriteFile(fixture.generation, []byte("two"), 0600); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}
+			switch scenario {
+			case "uuid change":
+				original := fixture.collector.client.Transport
+				var systems int
+				fixture.collector.client.Transport = fleetRoundTripper(func(request *http.Request) (*http.Response, error) {
+					if request.URL.Path == fixture.bundle.SystemPath {
+						systems++
+						if systems == 2 {
+							fixture.responses[fixture.bundle.SystemPath] = `{"UUID":"00000000-0000-4000-8000-000000000002"}`
+						}
+					}
+					return original.RoundTrip(request)
+				})
+			case "initial uuid":
+				fixture.responses[fixture.bundle.SystemPath] = `{"UUID":""}`
+			case "unexpected sensor":
+				fixture.responses[fixture.bundle.ThermalPath] = `{"Fans":[{"MemberId":"other","Name":"Fan","ReadingUnits":"RPM","Reading":3,"Status":{"State":"Enabled"}}]}`
+			case "tuple change":
+				fixture.bundle.Sensors[0].Name = "different"
+			case "duplicate":
+				fixture.responses[fixture.bundle.ThermalPath] = `{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":1,"Status":{"State":"Enabled"}},{"MemberId":"temp-1","Name":"Inlet","Status":{"State":"Disabled"}}]}`
+			case "thermal path":
+				fixture.bundle.ThermalPath = "/redfish/v1/Chassis/Other/Thermal"
+			case "association":
+				fixture.responses[fixture.bundle.SystemPath] = `{"UUID":"` + fixture.bundle.SystemUUID + `","Links":{"Chassis":[{"@odata.id":"/redfish/v1/Chassis/Other"}]}}`
+			case "multi system":
+				fixture.responses["/redfish/v1/Systems"] = `{"Members":[{"@odata.id":"/redfish/v1/Systems/Self"},{"@odata.id":"/redfish/v1/Systems/Other"}],"Members@odata.count":2}`
+			}
+			metrics, err := fixture.collect(context.Background())
+			if err == nil || len(metrics) != 0 {
+				t.Fatalf("accepted late failure %s: metrics=%d err=%v", scenario, len(metrics), err)
+			}
+		})
+	}
+}
+
+func TestFleetQualifiedPartialAbsentAndFresh(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	fixture.responses[fixture.bundle.ThermalPath] = `{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":-12,"Status":{"State":"Enabled"}}]}`
+	metrics, err := fixture.collect(context.Background())
+	if err != nil || len(metrics) != 1 {
+		t.Fatal("missing fan suppressed valid temperature", err)
+	}
+	fixture.responses[fixture.bundle.ThermalPath] = `{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":-12,"Status":{"State":"Disabled"}}]}`
+	metrics, err = fixture.collect(context.Background())
+	if err != nil || len(metrics) != 0 {
+		t.Fatal("disabled sensor backfilled", err)
+	}
+	fixture.responses[fixture.bundle.ThermalPath] = `{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":-8,"Status":{"State":"Enabled"}}]}`
+	metrics, err = fixture.collect(context.Background())
+	if err != nil || len(metrics) != 1 {
+		t.Fatal("no recovery", err)
+	}
+	value := &dto.Metric{}
+	if metrics[0].Write(value) != nil || value.GetGauge().GetValue() != -8 {
+		t.Fatal("old value recovered")
+	}
+}
+
+func TestFleetQualifiedCancellationAndSharedGate(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if metrics, err := fixture.collect(ctx); err == nil || len(metrics) != 0 {
+		t.Fatal("cancelled scrape accepted")
+	}
+	fixture.collector.gate <- struct{}{}
+	if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+		t.Fatal("overlap accepted")
+	}
+	if output := fleetGather(t, fixture.collector); strings.Contains(output, "idrac_sensors_") {
+		t.Fatal("raw overlap accepted")
+	}
+	<-fixture.collector.gate
+	if metrics, err := fixture.collect(context.Background()); err != nil || len(metrics) != 2 {
+		t.Fatal("gate not released", err)
+	}
+}
+
+func TestFleetQualifiedInvalidationDoesNotBlockRaw(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	fixture.guard.Invalidate()
+	if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+		t.Fatal("invalid generation accepted")
+	}
+	if output := fleetGather(t, fixture.collector); !strings.Contains(output, "fleet_hardware_collection_success 1") {
+		t.Fatal("qualification invalidation blocked raw")
+	}
+}
+
+func TestFleetRawIgnoresUnqualifiedIdentityFields(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	fixture.responses[fixture.bundle.SystemPath] = `{"Status":{"Health":"OK"},"UUID":42,"Links":"unsupported"}`
+	fixture.responses[fixture.bundle.ChassisPath] = `{"Thermal":{"@odata.id":"/redfish/v1/Chassis/Self/Thermal"},"Links":42}`
+	if output := fleetGather(t, fixture.collector); !strings.Contains(output, "fleet_hardware_collection_success 1") {
+		t.Fatal("identity-only data broke raw collection")
+	}
+	if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+		t.Fatal("malformed physical identity qualified")
+	}
+}
+
+func TestFleetQualifiedObservationUsesMillisecondPrecision(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	batch := fleetBatch{observedAt: time.Unix(123, 123456789), thermal: fleetThermal{}}
+	if err := json.Unmarshal([]byte(`{"Temperatures":[{"MemberId":"temp-1","Name":"Inlet","ReadingCelsius":0,"Status":{"State":"Enabled"}}]}`), &batch.thermal); err != nil {
+		t.Fatal(err)
+	}
+	observations, err := fixture.collector.qualifiedObservations(fixture.bundle, batch)
+	if err != nil || len(observations) != 1 || observations[0].observedAt.Nanosecond() != 123000000 {
+		t.Fatal("nonserialized timestamp validated", err)
+	}
+	if fmt.Sprint(*observations[0].value) != "0" {
+		t.Fatal("zero lost")
+	}
+}
+
+func TestFleetQualifiedExpiryLatchesUntilRestart(t *testing.T) {
+	fixture := newQualifiedFixture(t)
+	fixture.bundle.ExpiresAt = time.Now().Add(-time.Second)
+	if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+		t.Fatal("expired qualification accepted")
+	}
+	fixture.bundle.ExpiresAt = time.Now().Add(time.Hour)
+	if metrics, err := fixture.collect(context.Background()); err == nil || len(metrics) != 0 {
+		t.Fatal("expiry latch restored")
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatal("expired generation reached API")
+	}
+}
+
+func TestFleetUUIDSpelling(t *testing.T) {
+	expected := "00000000-0000-4000-8000-00000000000a"
+	for _, value := range []string{expected, strings.ToUpper(expected)} {
+		body, _ := json.Marshal(value)
+		if !fleetUUIDMatches(body, expected) {
+			t.Fatal("equivalent UUID rejected")
+		}
+	}
+	for _, value := range []string{"", "00000000-0000-0000-0000-000000000000", "{00000000-0000-4000-8000-00000000000a}", "0000000000004000800000000000000a"} {
+		body, _ := json.Marshal(value)
+		if fleetUUIDMatches(body, expected) {
+			t.Fatal("unsupported UUID spelling accepted")
+		}
+	}
+}

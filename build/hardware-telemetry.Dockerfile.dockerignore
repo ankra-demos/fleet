@@ -1,4 +1,7 @@
 *
+!internal/
+!internal/hardwarequalification/
+!internal/hardwarequalification/*.go
 !third_party/
 !third_party/idrac_exporter/
 !third_party/idrac_exporter/REVISION

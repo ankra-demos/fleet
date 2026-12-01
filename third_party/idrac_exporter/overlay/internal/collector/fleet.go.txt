@@ -204,20 +204,41 @@ func fleetHealthKnown(health string) bool {
 	return health == "OK" || health == "Warning" || health == "Critical"
 }
 
-func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metric, bool, error) {
+type fleetSystem struct {
+	SystemResponse
+	UUID  json.RawMessage `json:"UUID"`
+	Links json.RawMessage `json:"Links"`
+}
+
+type fleetChassis struct {
+	ChassisResponse
+	Links json.RawMessage `json:"Links"`
+}
+
+type fleetBatch struct {
+	system     fleetSystem
+	thermal    fleetThermal
+	thermalURL string
+	observedAt time.Time
+	systems    int
+	chassis    fleetChassis
+	requests   int
+}
+
+func (collector *FleetCollector) observe(ctx context.Context) (fleetBatch, error) {
 	read := fleetRead{collector: collector, ctx: ctx}
 	var root V1Response
 	rootURL, err := read.get(collector.base, "/redfish/v1/", &root)
 	if err != nil {
-		return nil, false, err
+		return fleetBatch{}, err
 	}
 	systems, err := read.members(rootURL, root.Systems.OdataId)
 	if err != nil {
-		return nil, false, err
+		return fleetBatch{}, err
 	}
 	chassis, err := read.members(rootURL, root.Chassis.OdataId)
 	if err != nil {
-		return nil, false, err
+		return fleetBatch{}, err
 	}
 	for _, selection := range []struct {
 		selected string
@@ -225,7 +246,7 @@ func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metr
 	}{{collector.target.SystemPath, systems}, {collector.target.ChassisPath, chassis}} {
 		selected, err := collector.resolve(collector.base, selection.selected)
 		if err != nil {
-			return nil, false, err
+			return fleetBatch{}, err
 		}
 		found := false
 		for _, member := range selection.members {
@@ -234,28 +255,38 @@ func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metr
 			}
 		}
 		if !found {
-			return nil, false, errFleetRead
+			return fleetBatch{}, errFleetRead
 		}
 	}
-	var system SystemResponse
+	var system fleetSystem
 	if _, err := read.get(collector.base, collector.target.SystemPath, &system); err != nil {
-		return nil, false, err
+		return fleetBatch{}, err
 	}
-	var enclosure ChassisResponse
+	var enclosure fleetChassis
 	chassisURL, err := read.get(collector.base, collector.target.ChassisPath, &enclosure)
+	if err != nil {
+		return fleetBatch{}, err
+	}
+	var thermal fleetThermal
+	thermalURL, err := read.get(chassisURL, enclosure.Thermal.OdataId, &thermal)
+	if err != nil {
+		return fleetBatch{}, err
+	}
+	if len(thermal.Fans)+len(thermal.Temperatures) > fleetMaxMembers {
+		return fleetBatch{}, errFleetRead
+	}
+	if thermal.FansNext != "" || thermal.TemperaturesNext != "" || (thermal.FansCount != nil && *thermal.FansCount != len(thermal.Fans)) || (thermal.TemperaturesCount != nil && *thermal.TemperaturesCount != len(thermal.Temperatures)) {
+		return fleetBatch{}, errFleetRead
+	}
+	return fleetBatch{system: system, chassis: enclosure, thermal: thermal, thermalURL: thermalURL.String(), observedAt: time.Now(), systems: len(systems), requests: read.requests}, nil
+}
+
+func (collector *FleetCollector) collect(ctx context.Context) ([]prometheus.Metric, bool, error) {
+	batch, err := collector.observe(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	var thermal fleetThermal
-	if _, err := read.get(chassisURL, enclosure.Thermal.OdataId, &thermal); err != nil {
-		return nil, false, err
-	}
-	if len(thermal.Fans)+len(thermal.Temperatures) > fleetMaxMembers {
-		return nil, false, errFleetRead
-	}
-	if thermal.FansNext != "" || thermal.TemperaturesNext != "" || (thermal.FansCount != nil && *thermal.FansCount != len(thermal.Fans)) || (thermal.TemperaturesCount != nil && *thermal.TemperaturesCount != len(thermal.Temperatures)) {
-		return nil, false, errFleetRead
-	}
+	system, thermal := batch.system.SystemResponse, batch.thermal
 	metrics := make(chan prometheus.Metric, 2*fleetMaxMembers+1)
 	complete := fleetHealthKnown(system.Status.Health) && len(thermal.Fans) > 0 && len(thermal.Temperatures) > 0
 	if fleetHealthKnown(system.Status.Health) {

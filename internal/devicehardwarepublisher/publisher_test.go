@@ -3,6 +3,7 @@ package devicehardwarepublisher
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -146,9 +147,11 @@ func newTestPublisher(t *testing.T) (*Publisher, *apiFixture, *time.Time) {
 	t.Helper()
 	c := fixtureConfig()
 	api := &apiFixture{projectUID: c.ProjectUID, deviceUID: c.Devices[0].UID, revision: "1"}
-	server := httptest.NewServer(api)
+	server := httptest.NewTLSServer(api)
 	t.Cleanup(server.Close)
-	a, err := authorityFromConfig(c, &rest.Config{Host: server.URL})
+	c.ProjectAuthority = strings.TrimPrefix(server.URL, "https://")
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	a, err := authorityFromConfig(c, &rest.Config{Host: server.URL, BearerToken: "synthetic-reader", TLSClientConfig: rest.TLSClientConfig{CAData: ca}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,125 @@
+{
+  "receivers": {
+    "prometheus/fleet_hardware_candidate": {
+      "config": {
+        "scrape_configs": [
+          {
+            "follow_redirects": false,
+            "honor_labels": false,
+            "honor_timestamps": true,
+            "job_name": "fleet-device-hardware",
+            "metric_relabel_configs": [
+              {
+                "regex": "component",
+                "action": "labeldrop"
+              },
+              {
+                "source_labels": [
+                  "__name__",
+                  "id",
+                  "name",
+                  "units",
+                  "context"
+                ],
+                "separator": ";",
+                "regex": "idrac_sensors_fan_speed;fan-1;Fan \\(A\\)\\+;rpm;",
+                "target_label": "component",
+                "replacement": "0",
+                "action": "replace"
+              },
+              {
+                "source_labels": [
+                  "__name__",
+                  "id",
+                  "name",
+                  "units",
+                  "context"
+                ],
+                "separator": ";",
+                "regex": "idrac_sensors_temperature;temp-1;Inlet;celsius;Intake",
+                "target_label": "component",
+                "replacement": "7",
+                "action": "replace"
+              },
+              {
+                "source_labels": [
+                  "component"
+                ],
+                "regex": "[0-9]+",
+                "action": "keep"
+              },
+              {
+                "source_labels": [
+                  "__name__"
+                ],
+                "regex": "idrac_sensors_fan_speed",
+                "target_label": "__name__",
+                "replacement": "datum_fleet_device_hardware_fan_speed_rpm",
+                "action": "replace"
+              },
+              {
+                "source_labels": [
+                  "__name__"
+                ],
+                "regex": "idrac_sensors_temperature",
+                "target_label": "__name__",
+                "replacement": "datum_fleet_device_hardware_temperature_celsius",
+                "action": "replace"
+              },
+              {
+                "target_label": "device",
+                "replacement": "synthetic-device",
+                "action": "replace"
+              },
+              {
+                "target_label": "device_uid",
+                "replacement": "device-uid",
+                "action": "replace"
+              },
+              {
+                "target_label": "project_authority",
+                "replacement": "api.example.invalid",
+                "action": "replace"
+              },
+              {
+                "target_label": "project_uid",
+                "replacement": "project-uid",
+                "action": "replace"
+              },
+              {
+                "target_label": "resourcemanager_datumapis_com_project_name",
+                "replacement": "synthetic-owner",
+                "action": "replace"
+              },
+              {
+                "target_label": "visibility",
+                "replacement": "inventory_owner",
+                "action": "replace"
+              },
+              {
+                "regex": "__name__|component|device|device_uid|project_authority|project_uid|resourcemanager_datumapis_com_project_name|visibility",
+                "action": "labelkeep"
+              }
+            ],
+            "metrics_path": "/scrape",
+            "params": {
+              "target": [
+                "synthetic-target"
+              ]
+            },
+            "scheme": "http",
+            "scrape_interval": "60s",
+            "scrape_timeout": "55s",
+            "static_configs": [
+              {
+                "targets": [
+                  "127.0.0.1:19348"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

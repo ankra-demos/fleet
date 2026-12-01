@@ -55,6 +55,12 @@ Project regardless of allocation or custody. An [independent publisher](docs/enh
 adds authenticated inventory reads and qualified source ingestion with synthetic
 tests; it is not deployed. Metal consumer metrics retain separate activation/release gates.
 
+The [OpenTelemetry enrichment prototype](docs/enhancements/hardware-telemetry/otel-enrichment.md)
+explores moving sensor normalization and transport into a stock Collector while
+Fleet retains qualification and inventory-owner authority. Its generated receiver
+configuration is not an authorized publishing pipeline: runtime authority,
+freshness, and removal handling remain rollout prerequisites.
+
 Control-plane [resource metadata](docs/enhancements/hardware-telemetry/resource-metadata.md)
 is a separate feed: Fleet defines
 `ResourceMetricsPolicy` objects for resource-metrics to evaluate against inventory

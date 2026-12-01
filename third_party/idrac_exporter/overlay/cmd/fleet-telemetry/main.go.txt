@@ -21,7 +21,12 @@ import (
 )
 
 type settings struct {
-	Targets map[string]collector.FleetTarget `json:"targets"`
+	Targets              map[string]collector.FleetTarget `json:"targets"`
+	Qualified            map[string]qualifiedSettings     `json:"qualified,omitempty"`
+	ActiveGenerationFile string                           `json:"active_generation_file,omitempty"`
+	filename             string
+	body                 []byte
+	loadedCA             map[string][]byte
 }
 
 func readSettings(filename string) (settings, error) {
@@ -44,6 +49,7 @@ func readSettings(filename string) (settings, error) {
 	if decoder.Decode(&result) != nil || decoder.Decode(new(any)) != io.EOF || len(result.Targets) == 0 || len(result.Targets) > 256 {
 		return result, errors.New("invalid hardware configuration")
 	}
+	result.filename, result.body = filename, body
 	return result, nil
 }
 
@@ -51,6 +57,8 @@ func handler(settings settings, timeout time.Duration) (http.Handler, error) {
 	config.Config = config.NewConfig()
 	config.Config.MetricsPrefix = "idrac"
 	handlers := map[string]http.Handler{}
+	collectors := map[string]*collector.FleetCollector{}
+	settings.loadedCA = map[string][]byte{}
 	ids := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 	endpoints := map[string]bool{}
 	for id, target := range settings.Targets {
@@ -71,6 +79,7 @@ func handler(settings settings, timeout time.Duration) (http.Handler, error) {
 			if !roots.AppendCertsFromPEM(data) {
 				return nil, errors.New("invalid hardware CA")
 			}
+			settings.loadedCA[id] = data
 		}
 		client, err := collector.NewFleetCollector(target, roots, timeout)
 		if err != nil {
@@ -81,8 +90,16 @@ func handler(settings settings, timeout time.Duration) (http.Handler, error) {
 			return nil, errors.New("cannot register hardware collector")
 		}
 		handlers[id] = promhttp.HandlerFor(registry, promhttp.HandlerOpts{MaxRequestsInFlight: 1})
+		collectors[id] = client
 	}
 	mux := http.NewServeMux()
+	if len(settings.Qualified) > 0 {
+		qualified, err := qualifiedHandler(settings, collectors, timeout)
+		if err != nil {
+			return nil, err
+		}
+		mux.Handle("/scrape/qualified", qualified)
+	}
 	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet {
 			writer.WriteHeader(http.StatusMethodNotAllowed)
