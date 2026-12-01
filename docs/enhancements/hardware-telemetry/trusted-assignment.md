@@ -42,10 +42,11 @@ Raw operator collection stays independent. There is no management API credential
 active-generation marker, bypass flag, or second qualified endpoint.
 
 The control plane must register and remove targets and keep exporter/scraper
-configuration consistent through ownership or hardware changes. The subsequent
-[Device-driven controller](dynamic-controller.md) implements scoped inventory
-reconciliation, sensor discovery, and worker replacement; its installation remains
-inactive by default and live rollout is not established by synthetic tests. A stale assignment
+configuration consistent through ownership or hardware changes. The proposed
+[BMC telemetry architecture](architecture.md) integrates that automation with the
+existing shared exporter and Collector. The earlier
+[Device-driven controller](dynamic-controller.md) implements per-device worker
+replacement, a superseded deployment model that remains inactive. A stale assignment
 continues to label fresh readings with its configured owner until the control
 plane replaces or removes it. That is the explicit trust boundary, not a source
 lease failure. Already queued samples retain their original labels and timestamps;

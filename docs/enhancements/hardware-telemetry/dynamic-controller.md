@@ -1,5 +1,11 @@
 # Device-driven hardware telemetry
 
+> Superseded deployment model: the [BMC telemetry architecture](architecture.md)
+> proposes integrating dynamic targets into the existing shared exporter and
+> OpenTelemetry Collector. This document records the per-device worker
+> implementation in PR #293; it is not the approved rollout architecture. Keep its
+> installation inactive while the integration is revised.
+
 ## Scope and implementation status
 
 This work replaces manual per-Device assignment, receiver, and federation editing
