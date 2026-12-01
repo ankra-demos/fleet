@@ -59,9 +59,12 @@ The [trusted assignment exporter](docs/enhancements/hardware-telemetry/trusted-a
 accepts control-plane targets, owner labels, and sensor maps without inventory
 polling or configuration expiry. It preserves verified BMC TLS, mTLS scraper
 authentication, source timestamps, and sample freshness. The control plane owns
-stale assignments and target removal; its registration/removal controller is
-subsequent work, not implemented here. A stock OpenTelemetry Collector performs
-normalization and transport using matching assignment configuration.
+stale assignments and target removal. The [Device-driven controller](docs/enhancements/hardware-telemetry/dynamic-controller.md)
+discovers registered Devices within configured inventory Projects and generates
+isolated source/Collector workers and federation. It has synthetic lifecycle tests
+and inactive deployment packaging, not a verified live rollout. A stock
+OpenTelemetry Collector performs normalization and transport using matching
+assignment configuration.
 
 Control-plane [resource metadata](docs/enhancements/hardware-telemetry/resource-metadata.md)
 is a separate feed: Fleet defines

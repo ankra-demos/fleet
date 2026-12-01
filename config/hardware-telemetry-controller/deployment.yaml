@@ -1,0 +1,142 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fleet-hardware-telemetry
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+---
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [fleet-hardware-telemetry-controller]
+    verbs: [get, update]
+  - apiGroups: ['']
+    resources: [secrets]
+    verbs: [get, list, create, delete]
+  - apiGroups: ['']
+    resources: [configmaps]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, delete]
+  - apiGroups: [operator.victoriametrics.com]
+    resources: [vmscrapeconfigs]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fleet-hardware-telemetry-controller
+subjects:
+  - kind: ServiceAccount
+    name: fleet-hardware-telemetry-controller
+    namespace: fleet-hardware-telemetry
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+data:
+  controller.json: |
+    {
+      "authority": "milo.example.test",
+      "scopes": [{"project": "example-project", "namespaces": ["inventory"]}],
+      "pollIntervalSeconds": 30,
+      "refreshIntervalSeconds": 3600,
+      "discoveryTimeoutSeconds": 60,
+      "maxTargets": 100,
+      "render": {
+        "Namespace": "fleet-hardware-telemetry",
+        "FederationNamespace": "fleet-hardware-telemetry",
+        "ControllerID": "hardware-primary",
+        "SourceImage": "ghcr.io/datum-cloud/fleet-hardware-telemetry@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+        "CollectorImage": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+        "ServerTLSSecret": "hardware-source-tls",
+        "ClientTLSSecret": "hardware-collector-tls",
+        "ServerName": "hardware-source.example.test",
+        "ClientURISAN": "spiffe://example.test/hardware-collector",
+        "RemoteWriteURL": "http://vminsert.metrics.svc:8480/insert/0/prometheus/api/v1/write",
+        "FederationTarget": "vmselect.metrics.svc:8481",
+        "MaxSampleAgeSeconds": 120
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-hardware-telemetry-controller
+  namespace: fleet-hardware-telemetry
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: fleet-hardware-telemetry-controller
+  template:
+    metadata:
+      labels:
+        app: fleet-hardware-telemetry-controller
+    spec:
+      serviceAccountName: fleet-hardware-telemetry-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: ghcr.io/datum-cloud/fleet-hardware-telemetry-controller:REPLACE_WITH_RELEASE
+          args:
+            - --config=/etc/controller/controller.json
+            - --root-kubeconfig=/etc/project-reader/kubeconfig
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/controller
+              readOnly: true
+            - name: project-reader
+              mountPath: /etc/project-reader
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: fleet-hardware-telemetry-controller
+        - name: project-reader
+          secret:
+            secretName: hardware-telemetry-project-reader
+            defaultMode: 0440
