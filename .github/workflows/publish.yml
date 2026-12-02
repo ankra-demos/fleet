@@ -45,18 +45,6 @@ jobs:
       platforms: linux/amd64,linux/arm64
     secrets: inherit
 
-  publish-hardware-telemetry-controller-image:
-    permissions:
-      id-token: write
-      contents: read
-      packages: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.27.1
-    with:
-      image-name: fleet-hardware-telemetry-controller
-      dockerfile-path: build/hardware-telemetry-controller.Dockerfile
-      platforms: linux/amd64,linux/arm64
-    secrets: inherit
-
   publish-provider-ui-plugin-image:
     permissions:
       id-token: write

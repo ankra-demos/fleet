@@ -129,7 +129,7 @@ func TestIncompletePaginationDoesNotRetireExistingTarget(t *testing.T) {
 	fixture.running(t, 1)
 }
 
-func TestMissingTLSWithdrawsButUnknownTLSReadPreserves(t *testing.T) {
+func TestMissingOrUnknownTLSWithdrawsWithoutRemovingLedger(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unknown", true: "missing"}[missing], func(t *testing.T) {
 			fixture := newFixture(t)
@@ -149,17 +149,11 @@ func TestMissingTLSWithdrawsButUnknownTLSReadPreserves(t *testing.T) {
 			if err := fixture.controller.Reconcile(context.Background()); err == nil {
 				t.Fatal("expected incomplete TLS state")
 			}
-			if missing {
-				for attempt := 0; attempt < 10; attempt++ {
-					fixture.rollout(t)
-					_ = fixture.controller.Reconcile(context.Background())
-				}
+			fixture.running(t, 0)
+			states, err := fixture.controller.states(context.Background())
+			if err != nil || len(states) != 1 {
+				t.Fatal("TLS uncertainty erased ledger")
 			}
-			want := 1
-			if missing {
-				want = 0
-			}
-			fixture.running(t, want)
 		})
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,12 +28,10 @@ import (
 )
 
 var (
-	secretResource     = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
-	deploymentResource = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
-	podResource        = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	secretResource = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
 )
 
-func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
+func TestRegisteredDevicesProduceSeparatedDesiredConfiguration(t *testing.T) {
 	ctx := context.Background()
 	project := object("resourcemanager.miloapis.com/v1alpha1", "Project", "", "owner", "project-1")
 	root := fakeClient(project)
@@ -46,12 +43,11 @@ func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
 		"collector.json": `{"receivers":{"otlp":{"protocols":{"grpc":{}}}},"exporters":{"debug":{}},"service":{"pipelines":{"logs":{"receivers":["otlp"],"exporters":["debug"]}}}}`,
 		"raw-ca.pem":     "synthetic baseline trust",
 	})
-	local := fakeClient(tlsSecret("server-tls"), tlsSecret("client-tls"), baseline, sharedDeployment("source"), sharedDeployment("collector"))
+	local := fakeClient(tlsSecret("server-tls"), tlsSecret("client-tls"), baseline)
 	config := controller.Config{
 		Authority: "inventory.example.invalid", Scopes: []controller.Scope{{Project: "owner", Namespaces: []string{"inventory"}}},
-		PollIntervalSeconds: 5, RefreshIntervalSeconds: 3600, DiscoveryTimeoutSeconds: 10, MaxTargets: 10,
-		BaselineSecret: "baseline", SourceDeployment: controller.Workload{Name: "source", Volume: "generation"},
-		CollectorDeployment: controller.Workload{Name: "collector", Volume: "generation"},
+		ReconcileIntervalSeconds: 5, RefreshIntervalSeconds: 3600, DiscoveryTimeoutSeconds: 10, MaxTargets: 10,
+		BaselineSecret: "baseline", DesiredSourceSecret: "source", DesiredCollectorSecret: "collector",
 		Render: render.Config{
 			Namespace: "telemetry", ControllerID: "site-one", GenerationName: "site-hardware",
 			SourceURL:       "https://source.example.invalid:9349",
@@ -76,35 +72,13 @@ func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
 	reconciler := newController()
 	reconcile := func() {
 		t.Helper()
-		for attempt := 0; attempt < 20; attempt++ {
-			err := reconciler.Reconcile(ctx)
-			if err == nil {
-				return
-			}
-			if !errors.Is(err, controller.ErrPending) {
-				t.Fatal(err)
-			}
-			completeSharedRollouts(t, ctx, local)
+		if err := reconciler.Reconcile(ctx); err != nil {
+			t.Fatal(err)
 		}
-		t.Fatal("shared configuration did not converge")
 	}
 	assertTargets := func(count int) {
 		t.Helper()
-		objects, err := local.Resource(deploymentResource).Namespace("telemetry").List(ctx, metav1.ListOptions{})
-		if err != nil || len(objects.Items) != 2 {
-			t.Fatalf("existing shared workloads changed: %v", err)
-		}
-		for _, deployment := range objects.Items {
-			if string(deployment.GetUID()) != deployment.GetName()+"-uid" {
-				t.Fatal("existing workload replaced")
-			}
-			containers, _, _ := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
-			original, _, _ := unstructured.NestedSlice(sharedDeployment(deployment.GetName()).Object, "spec", "template", "spec", "containers")
-			if !reflect.DeepEqual(containers, original) {
-				t.Fatal("existing container or mount settings changed")
-			}
-		}
-		source := appliedConfiguration(t, ctx, local, "source", "config.json")
+		source := desiredConfiguration(t, ctx, local, "source", "config.json")
 		targets := source["targets"].(map[string]any)
 		if len(targets) != count+1 || !reflect.DeepEqual(targets["operator-raw"], map[string]any{"endpoint": "https://raw.example.invalid", "username": "raw", "password": "synthetic"}) {
 			t.Fatal("wrong target count or altered raw target")
@@ -113,7 +87,7 @@ func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
 		if len(qualified) != count {
 			t.Fatalf("qualified target count %d, wanted %d", len(qualified), count)
 		}
-		collectorConfig := appliedConfiguration(t, ctx, local, "collector", "collector.json")
+		collectorConfig := desiredConfiguration(t, ctx, local, "collector", "collector.json")
 		receivers := collectorConfig["receivers"].(map[string]any)
 		hardware, configured := receivers["prometheus/fleet_hardware"].(map[string]any)
 		if configured != (count > 0) {
@@ -138,7 +112,7 @@ func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
 			t.Fatal("unrelated Collector pipeline changed")
 		}
 		for _, action := range local.Actions() {
-			if action.GetResource().Resource == "vmscrapeconfigs" || action.GetResource() == deploymentResource && (action.GetVerb() == "create" || action.GetVerb() == "delete") {
+			if action.GetResource().Resource == "vmscrapeconfigs" || action.GetResource().Resource == "deployments" || action.GetResource().Resource == "pods" {
 				t.Fatal("controller attempted workload or federation management")
 			}
 		}
@@ -209,58 +183,9 @@ func TestRegisteredDevicesConfigureExistingSharedPipeline(t *testing.T) {
 	}
 }
 
-func sharedDeployment(name string) *unstructured.Unstructured {
-	deployment := object("apps/v1", "Deployment", "telemetry", name, name+"-uid")
-	deployment.SetGeneration(1)
-	deployment.SetAnnotations(map[string]string{"fleet.datumapis.com/telemetry-controller": "site-one"})
-	deployment.Object["spec"] = map[string]any{
-		"replicas": int64(1), "strategy": map[string]any{"type": "Recreate"},
-		"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
-		"template": map[string]any{
-			"metadata": map[string]any{"labels": map[string]any{"app": name}},
-			"spec": map[string]any{
-				"containers": []any{map[string]any{"name": name, "image": "synthetic:unchanged", "volumeMounts": []any{map[string]any{"name": "generation", "mountPath": "/run/telemetry", "readOnly": true}}}},
-				"volumes":    []any{map[string]any{"name": "generation", "secret": map[string]any{"secretName": "baseline"}}},
-			},
-		},
-	}
-	return deployment
-}
-
-func completeSharedRollouts(t *testing.T, ctx context.Context, local *fake.FakeDynamicClient) {
+func desiredConfiguration(t *testing.T, ctx context.Context, local *fake.FakeDynamicClient, workload, filename string) map[string]any {
 	t.Helper()
-	for _, name := range []string{"source", "collector"} {
-		deployment, err := local.Resource(deploymentResource).Namespace("telemetry").Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		deployment.Object["status"] = map[string]any{"observedGeneration": deployment.GetGeneration(), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "availableReplicas": int64(1), "unavailableReplicas": int64(0)}
-		if _, err := local.Resource(deploymentResource).Namespace("telemetry").UpdateStatus(ctx, deployment, metav1.UpdateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		annotations, _, _ := unstructured.NestedStringMap(deployment.Object, "spec", "template", "metadata", "annotations")
-		pod := object("v1", "Pod", "telemetry", name+"-pod", name+"-pod-uid")
-		pod.SetLabels(map[string]string{"app": name})
-		pod.SetAnnotations(annotations)
-		pod.Object["status"] = map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}, "containerStatuses": []any{map[string]any{"name": name, "ready": true}}}
-		pod.Object["spec"], _, _ = unstructured.NestedMap(deployment.Object, "spec", "template", "spec")
-		if err := local.Tracker().Update(podResource, pod, "telemetry"); err != nil {
-			if err := local.Tracker().Create(podResource, pod, "telemetry"); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-}
-
-func appliedConfiguration(t *testing.T, ctx context.Context, local *fake.FakeDynamicClient, workload, filename string) map[string]any {
-	t.Helper()
-	deployment, err := local.Resource(deploymentResource).Namespace("telemetry").Get(ctx, workload, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	volumes, _, _ := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
-	name := volumes[0].(map[string]any)["secret"].(map[string]any)["secretName"].(string)
-	secret, err := local.Resource(secretResource).Namespace("telemetry").Get(ctx, name, metav1.GetOptions{})
+	secret, err := local.Resource(secretResource).Namespace("telemetry").Get(ctx, workload, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,8 +222,7 @@ func tlsSecret(name string) *unstructured.Unstructured {
 func fakeClient(objects ...runtime.Object) *fake.FakeDynamicClient {
 	return fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		controller.DeviceResource: "DeviceList", controller.ProjectResource: "ProjectList", secretResource: "SecretList",
-		deploymentResource:                      "DeploymentList",
-		{Version: "v1", Resource: "configmaps"}: "ConfigMapList", {Version: "v1", Resource: "pods"}: "PodList",
+		{Version: "v1", Resource: "configmaps"}: "ConfigMapList",
 	}, objects...)
 }
 

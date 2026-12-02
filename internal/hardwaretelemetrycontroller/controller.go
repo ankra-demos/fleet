@@ -2,7 +2,6 @@ package hardwaretelemetrycontroller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sort"
 	"time"
@@ -113,18 +112,11 @@ func (controller *Controller) Reconcile(ctx context.Context) error {
 		if !retained.Enabled {
 			continue
 		}
-		object, files, err := controller.secret(ctx, retained.CredentialSecret)
-		if err != nil {
-			return errors.Join(errors.Join(failures...), safeError("cached credential read"))
+		credential, authorized := credentials[key]
+		if !authorized || retained.InputHash != digest([]any{retained.Device, credential.value, credential.version}) {
+			continue
 		}
-		if !controller.owned(object, key) || object.GetLabels()[roleLabel] != "credential-cache" {
-			return ErrOwnership
-		}
-		var credential hardwaretelemetryrender.Credential
-		if json.Unmarshal(files["credential.json"], &credential) != nil {
-			return safeError("cached credential decode")
-		}
-		targets = append(targets, hardwaretelemetryrender.Target{Assignment: retained.Assignment, Credential: credential})
+		targets = append(targets, hardwaretelemetryrender.Target{Assignment: retained.Assignment, Credential: hardwaretelemetryrender.Credential{Username: credential.value.Username, Password: credential.value.Password, SPKISHA256: credential.value.SPKISHA256}})
 	}
 	if len(targets) > controller.config.MaxTargets {
 		return errors.New("retained hardware target bound exceeded")
@@ -132,7 +124,7 @@ func (controller *Controller) Reconcile(ctx context.Context) error {
 	if len(states) == 0 && inventoryErr != nil {
 		return errors.Join(failures...)
 	}
-	failures = append(failures, controller.reconcileSite(ctx, targets))
+	failures = append(failures, controller.publish(ctx, targets, states))
 	return errors.Join(failures...)
 }
 
@@ -158,15 +150,6 @@ func (controller *Controller) refresh(ctx context.Context, retained *state, devi
 	}
 	retained.Device, retained.Assignment, retained.Ledger = device, assignment, ledger
 	retained.LastDiscovery, retained.InputHash = controller.now(), inputHash
-	retained.Enabled = false
-	if err := controller.save(ctx, retained); err != nil {
-		return err
-	}
-	body, _ := json.Marshal(hardwaretelemetryrender.Credential{Username: credential.value.Username, Password: credential.value.Password, SPKISHA256: credential.value.SPKISHA256})
-	retained.CredentialSecret = "telemetry-credential-" + digest([]string{stateKey(device), inputHash})[:40]
-	if err := controller.ensureSecret(ctx, retained.CredentialSecret, stateKey(device), "credential-cache", map[string][]byte{"credential.json": body}); err != nil {
-		return err
-	}
 	retained.Enabled = true
 	if err := controller.save(ctx, retained); err != nil {
 		retained.Enabled = false

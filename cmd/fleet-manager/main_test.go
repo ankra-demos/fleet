@@ -20,6 +20,20 @@ func parse(t *testing.T, args ...string) error {
 
 var required = []string{"--config=/etc/fleet/manager/config.yaml", "--private-namespace=fleet-system-private", "--leader-election-namespace=fleet-system"}
 
+func TestHardwareTelemetryFlagIsExplicitOptIn(t *testing.T) {
+	flags := flag.NewFlagSet("fleet-manager", flag.ContinueOnError)
+	options := bindFlags(flags)
+	if options.hardwareTelemetryConfigPath != "" {
+		t.Fatal("telemetry enabled by default")
+	}
+	if err := flags.Parse([]string{"--hardware-telemetry-config=/etc/fleet/telemetry.json"}); err != nil {
+		t.Fatal(err)
+	}
+	if options.hardwareTelemetryConfigPath != "/etc/fleet/telemetry.json" {
+		t.Fatal("telemetry configuration flag ignored")
+	}
+}
+
 func TestDefaultConfigurationHasNoSyntheticIntegration(t *testing.T) {
 	if err := parse(t, required...); err != nil {
 		t.Fatal(err)

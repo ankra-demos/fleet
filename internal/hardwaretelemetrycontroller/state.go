@@ -9,24 +9,20 @@ import (
 
 	"go.datum.net/fleet/internal/hardwarequalification"
 	"go.datum.net/fleet/internal/hardwaretelemetrydiscovery"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-var ErrLedgerMissing = errors.New("owned telemetry resources lack durable state; restore ledger and clear quarantine explicitly")
+var ErrLedgerMissing = errors.New("owned telemetry resources lack durable state; restore ledger before publishing desired outputs")
 
 type state struct {
-	Device           hardwaretelemetrydiscovery.Device `json:"device"`
-	Ledger           hardwaretelemetrydiscovery.Ledger `json:"ledger"`
-	Assignment       hardwarequalification.Assignment  `json:"assignment"`
-	LastDiscovery    time.Time                         `json:"lastDiscovery"`
-	InputHash        string                            `json:"inputHash"`
-	CredentialSecret string                            `json:"credentialSecret"`
-	Enabled          bool                              `json:"enabled"`
-	Resources        []json.RawMessage                 `json:"resources,omitempty"`
-	object           *unstructured.Unstructured
+	Device        hardwaretelemetrydiscovery.Device `json:"device"`
+	Ledger        hardwaretelemetrydiscovery.Ledger `json:"ledger"`
+	Assignment    hardwarequalification.Assignment  `json:"assignment"`
+	LastDiscovery time.Time                         `json:"lastDiscovery"`
+	InputHash     string                            `json:"inputHash"`
+	Enabled       bool                              `json:"enabled"`
+	object        *unstructured.Unstructured
 }
 
 func (controller *Controller) owned(object *unstructured.Unstructured, key string) bool {
@@ -46,6 +42,16 @@ func (controller *Controller) states(ctx context.Context) (map[string]*state, er
 			continue
 		}
 		body, _, _ := unstructured.NestedString(object.Object, "data", "state.json")
+		var legacy struct {
+			CredentialSecret string            `json:"credentialSecret"`
+			Resources        []json.RawMessage `json:"resources"`
+		}
+		if json.Unmarshal([]byte(body), &legacy) != nil {
+			return nil, safeError("durable state decode")
+		}
+		if len(legacy.Resources) != 0 || legacy.CredentialSecret != "" {
+			return nil, ErrLegacyOutputs
+		}
 		var retained state
 		if json.Unmarshal([]byte(body), &retained) != nil {
 			return nil, safeError("durable state decode")
@@ -53,9 +59,6 @@ func (controller *Controller) states(ctx context.Context) (map[string]*state, er
 		key := stateKey(retained.Device)
 		if object.GetName() != "telemetry-state-"+key || !controller.owned(object, key) || object.GetDeletionTimestamp() != nil {
 			return nil, ErrOwnership
-		}
-		if len(retained.Resources) != 0 {
-			return nil, ErrLedgerMissing
 		}
 		retained.object = object.DeepCopy()
 		states[key] = &retained
@@ -126,78 +129,4 @@ func (controller *Controller) secret(ctx context.Context, name string) (*unstruc
 		files[name] = value
 	}
 	return object, files, nil
-}
-
-func (controller *Controller) ensureSecret(ctx context.Context, name, key, role string, files map[string][]byte) error {
-	object, existing, err := controller.secret(ctx, name)
-	if err == nil {
-		if !controller.owned(object, key) || object.GetLabels()[roleLabel] != role || digest(existing) != digest(files) {
-			return ErrOwnership
-		}
-		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return safeError("immutable Secret preflight")
-	}
-	data := map[string]any{}
-	for name, value := range files {
-		data[name] = base64.StdEncoding.EncodeToString(value)
-	}
-	object = &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Secret", "immutable": true, "type": "Opaque", "data": data}}
-	object.SetName(name)
-	object.SetNamespace(controller.config.Render.Namespace)
-	object.SetLabels(controller.labels(key, role))
-	if _, err := controller.clients.Local.Resource(secrets).Namespace(object.GetNamespace()).Create(ctx, object, metav1.CreateOptions{}); err != nil {
-		return safeError("immutable Secret create")
-	}
-	return nil
-}
-
-func (controller *Controller) checkOrphans(ctx context.Context, states map[string]*state) error {
-	site, err := controller.site(ctx)
-	if err != nil {
-		return err
-	}
-	for _, key := range site.LedgerKeys {
-		if states[key] == nil {
-			_, err := controller.saveRecord(ctx, "telemetry-quarantine-"+digest(key)[:40], key, "quarantine", map[string]string{"missingState": key}, nil)
-			return errors.Join(ErrLedgerMissing, err)
-		}
-	}
-	if site.object == nil {
-		generations, err := list(ctx, controller.clients.Local.Resource(secrets).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=generation", controller.config.MaxTargets*100)
-		if err != nil {
-			return err
-		}
-		if len(generations) > 0 {
-			return ErrLedgerMissing
-		}
-	}
-	quarantines, err := list(ctx, controller.clients.Local.Resource(configMaps).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=quarantine", controller.config.MaxTargets*4)
-	if err != nil {
-		return err
-	}
-	if len(quarantines) != 0 {
-		return ErrLedgerMissing
-	}
-	objects, err := list(ctx, controller.clients.Local.Resource(secrets).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=credential-cache", controller.config.MaxTargets*100)
-	if err != nil {
-		return err
-	}
-	for _, resource := range []schema.GroupVersionResource{secrets, configMaps} {
-		legacy, err := list(ctx, controller.clients.Local.Resource(resource).Namespace(controller.config.Render.Namespace), managedLabel+"=true,"+controllerLabel+"="+controller.config.Render.ControllerID+","+roleLabel+"=worker", controller.config.MaxTargets*8)
-		if err != nil {
-			return err
-		}
-		objects = append(objects, legacy...)
-	}
-	for _, object := range objects {
-		key := object.GetLabels()[stateLabel]
-		if states[key] != nil {
-			continue
-		}
-		_, err := controller.saveRecord(ctx, "telemetry-quarantine-"+digest(key)[:40], key, "quarantine", map[string]string{"secret": object.GetName()}, nil)
-		return errors.Join(ErrLedgerMissing, err)
-	}
-	return nil
 }

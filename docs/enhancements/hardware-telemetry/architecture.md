@@ -40,12 +40,11 @@ Project-scoped access, retention, and customer exports. Fleet is a telemetry
 producer, not a telemetry distribution service.
 
 This is the agreed architectural direction as of December 1, 2026. The fixed-device
-staging integration has demonstrated fan and temperature delivery. PR #293 now
-implements shared configuration composition and reconciliation, replacing its
-earlier per-device worker prototype. Synthetic tests exercise registration,
-removal, and coordinated application; they do not establish a deployed dynamic
-pipeline or customer-query delivery. The [controller contract](dynamic-controller.md)
-describes the implementation and remaining rollout boundaries.
+staging integration has demonstrated fan and temperature delivery. Dynamic
+configuration belongs in the existing Fleet manager as optional reconciliation,
+not a separate telemetry controller. Fleet supplies desired configuration; the
+deployment owner applies it and restarts workloads. Discovery and compiler tests
+do not establish a deployed dynamic pipeline or customer-query delivery.
 
 This proposal covers telemetry for the inventory-owning Project, independent of
 Metal allocation. It does not activate the separate allocation-scoped consumer
@@ -112,17 +111,17 @@ instances; a Device registration does not by itself create a workload.
 | --- | --- |
 | Fleet inventory | Device identity, lifecycle, BMC endpoint, and owning Project; remains the authority for registration and removal. |
 | Credential and trust owner | Provide dedicated read-only BMC credentials and verified TLS trust through protected references, outside Git. Registration alone does not create either. |
-| Fleet telemetry reconciler | Observe authorized inventory, discover supported sensors, maintain stable component IDs, and produce matching exporter targets and Collector attribution configuration. |
+| Fleet manager (optional telemetry reconciliation) | Observe authorized inventory, discover supported sensors, maintain stable component IDs, and produce matching exporter targets and Collector attribution configuration. |
 | Existing hardware exporter | Read Redfish, validate physical/sensor identity, and expose timestamped qualified observations. It does not decide Project ownership. |
 | Existing OpenTelemetry Collector | Schedule scrapes, apply Project/Device/component attribution from Fleet-generated configuration, normalize metrics, and forward them using the existing transport. |
 | Platform Telemetry Service | Own metrics ingestion, storage, any internal federation, Project-scoped queries, retention, and customer exports through ExportPolicy. Consume already attributed metrics rather than determine Device ownership. |
-| Flux / deployment owner | Install and operate the shared workloads, certificates, network policy, and configuration-delivery mechanism. |
+| Flux / deployment owner | Install and operate the shared workloads, certificates, network policy, and configuration-delivery mechanism; apply desired configuration and restart workloads where required. |
 
 Each generated configuration surface must have one writer. The reconciler must
 not compete with Flux over Collector configuration or write ESO-managed Secrets.
-The rollout must explicitly hand the dynamic portions of configuration to their
-designated writer while retaining static workload ownership with the deployment
-owner. Fleet supplies authoritative identity mappings to the Collector; it does
+Desired configuration and workload application have separate owners: Fleet does
+not adopt or patch Deployments, restart workloads, or run a custom rollout state
+machine. Fleet supplies authoritative identity mappings to the Collector; it does
 not take over downstream delivery or query authorization.
 
 ### Platform Telemetry Service integration
@@ -199,7 +198,7 @@ delivery integration remains to be validated against the actual deployment.
 
 ### Device and configuration lifecycle
 
-![Registration and changes compose exporter and Collector configuration; retirement removes targets and scrape jobs through the same coordinated apply path](diagrams/shared-target-lifecycle.svg)
+![The Fleet manager supplies desired configuration after Device changes; the deployment owner applies it to the shared pipeline](diagrams/shared-target-lifecycle.svg)
 
 1. **Register.** Observe Devices within an explicitly authorized inventory scope.
    Select eligible lifecycle states and resolve the site, BMC route, credentials,
@@ -215,17 +214,17 @@ delivery integration remains to be validated against the actual deployment.
    targets into the existing site's pipeline without replacing unrelated jobs.
    Apply the owning Project and Device identity in the Collector configuration;
    do not generate a separate per-Device federation rule.
-4. **Apply.** Deliver protected configuration and coordinate its application to
-   exporter and Collector. Preserve revision agreement so mismatched
-   source/scraper configuration cannot be interpreted as valid observations.
+4. **Apply (deployment owner).** Apply matching protected exporter and Collector
+   configuration and restart where required. Fleet output alone is not proof of
+   application, workload convergence, or successful delivery.
 5. **Update or remove.** Reconcile identity, ownership, credential, trust, and
    sensor changes. Retirement or deletion removes the exporter target and its
    Collector scrape job. Do not enable both the old fixed-device configuration and its dynamic
-   replacement. Reconciliation retries incomplete application after restart.
+   replacement. The deployment owner verifies application of the updated inputs.
 
 The current exporter reads immutable inputs at startup and requires a restart
-when they change; this proposal does not assume hot reload. Initially, coordinated
-shared-pipeline updates may briefly interrupt collection for other targets.
+when they change; this proposal does not assume hot reload. Deployment-owner
+updates may briefly interrupt collection for other targets.
 Preserve existing raw target configuration and account for that interruption.
 Hot reload can follow if operational evidence warrants it, rather than motivating
 an immediate per-device workload manager.
@@ -267,34 +266,49 @@ merely to populate selectors.
 
 ### Implementation decisions
 
-The implementation composes an immutable operator baseline and current Assignments
-into one protected site generation. It patches only the generation Secret volume
-reference and rollout annotation on two explicitly handed-off existing Recreate
-Deployments. It does not create, delete, or scale workloads. Application withdraws
-generated Collector jobs first, restarts the exporter with the desired generation,
-then applies the matching Collector generation. Durable transition state supports
-retry after interruption; workload readiness and old-Pod absence gate progression.
-See the [installation contract](../../../config/hardware-telemetry-controller/README.md).
+Retain the existing discovery and configuration compiler contracts. Optional
+reconciliation in the Fleet manager composes current eligible Assignments with
+operator-supplied shared configuration, preserving unrelated targets and jobs.
+Enable it with `fleet-manager --hardware-telemetry-config=<strict JSON file>`;
+omitting the flag disables it. Reconciliation uses the existing manager queue and
+leader election, with `reconcileIntervalSeconds` controlling refresh. Authorized
+inventory scope is independent of Metal engagement; discovering Devices within
+configured Projects/namespaces does not discover all Projects.
 
-An Operator-generated Collector Deployment is not directly eligible for this
-handoff: annotation alone does not prevent the Operator from restoring its own
-configuration. A reviewed infra migration must transfer the relevant ownership or
-provide an authoritative-owner integration before dynamic activation. Do not
-silently patch a child resource behind its controller. Similarly, Flux must stop
-writing the exact handed-off fields, while retaining its other installation duties.
+This bounded telemetry refresh is separate from event-driven machine lifecycle
+reconciliation; it does not introduce polling into allocation or installation.
+Unknown credential or TLS reads suspend generated desired targets without
+discarding durable sensor mappings. Failed reads or output writes remain errors,
+not evidence that collection stopped; successful reads allow reconciliation to
+recover.
 
-The initial contract requires a nonempty raw baseline so the exporter remains
-valid after all dynamic targets are removed. The full protected generation is
-mounted by both workloads; this is shared configuration custody, not isolation of
-BMC credential bytes from the Collector. Separate configuration projections would
-require a different explicit mount/application contract.
+`desiredSourceSecret` and `desiredCollectorSecret` are distinct mutable owned
+outputs, also distinct from baseline and TLS inputs. Source output contains
+`config.json`, assignment files, and baseline auxiliaries. Collector output contains
+only `collector.json`: BMC passwords and source files must never enter its output
+or mount. Collector authentication/TLS auxiliary files remain separate
+deployment-owner inputs. Both outputs carry `telemetry-revision` (a common digest)
+and `telemetry-ledger-keys` annotations. The deployment owner rejects mixed
+revisions and coordinates safe delivery; two Secret writes are not atomic, and
+successful writes do not establish application or readiness.
 
-A separate reviewed infra change must supply the actual site/route bindings,
-protected baseline and credentials, supported ingress and access, and workload
-handoff. Validate the shared delivery path described above before retiring the
-proof's fixed-device federation rule, without gaps or duplicate delivery.
-Inventory scope initially may be explicit Projects/namespaces; automatic Device
-discovery within that scope is not discovery of all Projects in the platform.
+There is no credential cache or per-generation output. Minimal per-Device
+ledger/assignment/hash/time state retains no credentials. Updating or deleting
+configuration neither revokes a BMC password nor proves a process reloaded it.
+
+The deployment owner must verify separate mounts and access, no Collector access
+to source Secrets, disabled service-account token automount, restrictive security
+contexts, and the intended network/TLS policy. Fleet does not adopt workloads or
+patch Operator-generated children; removing rollout orchestration does not waive
+hardening. Legacy `credential-cache`, `generation`, or `worker` role records, or
+site/quarantine state, block reconciliation pending explicit migration. Fleet does
+not blindly delete them or read Pods to infer safety. Their owners must handle
+old shared credential mounts, retained Secrets, and credential rotation.
+
+A separate reviewed infra change must establish protected inputs, configuration
+application/restarts, and the supported ingress and Project-query path. Verify
+that path before retiring fixed-device collection or its proof federation bridge,
+without gaps or duplicate delivery. Synthetic tests do not verify this rollout.
 
 ### Acceptance tests
 
@@ -320,7 +334,7 @@ that the old fixed-device federation configuration is not duplicating delivery.
 
 **How is it enabled?** Through a separately reviewed staging configuration after
 inventory scope, BMC credentials/trust, and the platform ingestion contract are
-verified. Existing inactive prototype packaging is not activation approval.
+verified. The manager flag alone is not approval to activate workload delivery.
 
 **How is it disabled?** Withdraw dynamically managed targets/jobs through their
 designated configuration owner while preserving unrelated raw collection. An

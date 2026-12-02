@@ -32,10 +32,7 @@ var (
 	ProjectResource  = schema.GroupVersionResource{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Resource: "projects"}
 	configMaps       = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
 	secrets          = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
-	deployments      = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
-	pods             = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
 	ErrOwnership     = errors.New("telemetry resource ownership conflict")
-	ErrPending       = errors.New("shared telemetry generation convergence unconfirmed")
 	errTLSIneligible = errors.New("TLS credential missing, deleting, or incomplete")
 )
 
@@ -44,40 +41,32 @@ type Scope struct {
 	Namespaces []string `json:"namespaces"`
 }
 
-type Workload struct {
-	Name   string `json:"name"`
-	Volume string `json:"volume"`
-}
-
 type Config struct {
-	BaselineSecret          string                         `json:"baselineSecret"`
-	SourceDeployment        Workload                       `json:"sourceDeployment"`
-	CollectorDeployment     Workload                       `json:"collectorDeployment"`
-	Authority               string                         `json:"authority"`
-	Scopes                  []Scope                        `json:"scopes"`
-	Render                  hardwaretelemetryrender.Config `json:"render"`
-	PollIntervalSeconds     int                            `json:"pollIntervalSeconds"`
-	RefreshIntervalSeconds  int                            `json:"refreshIntervalSeconds"`
-	DiscoveryTimeoutSeconds int                            `json:"discoveryTimeoutSeconds"`
-	MaxTargets              int                            `json:"maxTargets"`
+	BaselineSecret           string                         `json:"baselineSecret"`
+	DesiredSourceSecret      string                         `json:"desiredSourceSecret"`
+	DesiredCollectorSecret   string                         `json:"desiredCollectorSecret"`
+	Authority                string                         `json:"authority"`
+	Scopes                   []Scope                        `json:"scopes"`
+	Render                   hardwaretelemetryrender.Config `json:"render"`
+	ReconcileIntervalSeconds int                            `json:"reconcileIntervalSeconds"`
+	RefreshIntervalSeconds   int                            `json:"refreshIntervalSeconds"`
+	DiscoveryTimeoutSeconds  int                            `json:"discoveryTimeoutSeconds"`
+	MaxTargets               int                            `json:"maxTargets"`
 }
 
 func (config Config) Validate() error {
-	if config.Authority == "" || len(config.Authority) > 253 || len(config.Scopes) == 0 || config.MaxTargets < 1 || config.MaxTargets > 10000 || config.PollIntervalSeconds < 1 || config.RefreshIntervalSeconds < 1 || config.DiscoveryTimeoutSeconds < 1 || config.DiscoveryTimeoutSeconds > 120 {
-		return errors.New("authority, bounded scopes/targets, and positive polling/refresh/discovery limits required")
+	if config.Authority == "" || len(config.Authority) > 253 || len(config.Scopes) == 0 || config.MaxTargets < 1 || config.MaxTargets > 255 || config.ReconcileIntervalSeconds < 1 || config.ReconcileIntervalSeconds > 3600 || config.RefreshIntervalSeconds < 1 || config.RefreshIntervalSeconds > 86400 || config.DiscoveryTimeoutSeconds < 1 || config.DiscoveryTimeoutSeconds > 120 {
+		return errors.New("authority, bounded scopes/targets, and positive reconcile/refresh/discovery limits required")
 	}
-	for _, value := range []string{config.Render.Namespace, config.SourceDeployment.Volume, config.CollectorDeployment.Volume} {
-		if len(validation.IsDNS1123Label(value)) != 0 {
-			return errors.New("explicit namespace and generation volume names required")
+	if len(validation.IsDNS1123Label(config.Render.Namespace)) != 0 {
+		return errors.New("explicit namespace required")
+	}
+	names := map[string]bool{}
+	for _, value := range []string{config.BaselineSecret, config.DesiredSourceSecret, config.DesiredCollectorSecret, config.Render.ServerTLSSecret, config.Render.ClientTLSSecret} {
+		if len(validation.IsDNS1123Subdomain(value)) != 0 || names[value] {
+			return errors.New("distinct valid baseline, output, and TLS Secret names required")
 		}
-	}
-	for _, value := range []string{config.BaselineSecret, config.SourceDeployment.Name, config.CollectorDeployment.Name} {
-		if len(validation.IsDNS1123Subdomain(value)) != 0 {
-			return errors.New("explicit baseline Secret and workload names required")
-		}
-	}
-	if config.SourceDeployment.Name == config.CollectorDeployment.Name {
-		return errors.New("source and Collector must be separate existing Deployments")
+		names[value] = true
 	}
 	if config.Render.ControllerID == "" || len(validation.IsValidLabelValue(config.Render.ControllerID)) != 0 {
 		return errors.New("valid controller ID required")

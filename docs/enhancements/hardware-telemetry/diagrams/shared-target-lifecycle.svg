@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="710" viewBox="0 0 960 710" role="img" aria-labelledby="title description">
   <title id="title">Device changes update shared telemetry configuration</title>
-  <desc id="description">Proposed lifecycle. Registration or changes trigger prerequisite resolution and bounded sensor discovery, then generation and coordinated application of exporter and Collector configuration. The Collector performs attribution from Fleet identity mappings. Missing inputs remain pending. Retirement or deletion removes the target and Collector job through the same apply path, without per-Device federation rules. Failed inventory reads are retried, not treated as deletion. Current exporter input changes require restart and may interrupt other targets.</desc>
+  <desc id="description">Proposed lifecycle. Optional reconciliation in the existing Fleet manager resolves prerequisites, discovers sensors, and supplies separate desiredSourceSecret and desiredCollectorSecret outputs. Both carry telemetry-revision and telemetry-ledger-keys annotations. The deployment owner rejects mixed revisions, applies configuration and restarts workloads; Fleet does not patch Deployments or run a rollout state machine. Retirement removes desired targets and jobs without per-Device federation rules. Failed inventory reads are unknown, not deletion. Configuration writes do not prove reload or delivery. Shared restarts may interrupt other targets.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -18,7 +18,7 @@
   <rect width="960" height="710" fill="white"/>
   <rect x="20" y="16" width="920" height="678" rx="10" fill="#eff6ff" stroke="#93b4df" stroke-width="1.5"/>
   <text x="44" y="55" class="heading">Reconcile targets, not per-Device workloads</text>
-  <text x="44" y="83" class="detail">Proposed lifecycle · confirmed inventory changes drive desired site configuration</text>
+  <text x="44" y="83" class="detail">Fleet manager · confirmed inventory changes drive desired site configuration</text>
   <rect x="60" y="108" width="500" height="64" rx="10" class="box"/>
   <text x="310" y="147" class="label" text-anchor="middle">Device registered or changed</text>
   <rect x="620" y="108" width="280" height="64" rx="10" class="box"/>
@@ -40,10 +40,10 @@
   <path d="M 310 440 L 310 490" class="line"/>
   <path d="M 760 440 L 760 490" class="line"/>
   <rect x="60" y="490" width="840" height="94" rx="10" fill="#f0fdf4" stroke="#96bda1" stroke-width="1.5"/>
-  <text x="480" y="523" class="label" text-anchor="middle">Coordinate application to the existing shared pipeline</text>
-  <text x="480" y="549" class="detail" text-anchor="middle">Deliver protected inputs; restart where required; verify convergence</text>
-  <text x="480" y="574" class="detail" text-anchor="middle">Preserve unrelated targets and jobs; retry incomplete application</text>
+  <text x="480" y="523" class="label" text-anchor="middle">Deployment owner applies configuration + restarts</text>
+  <text x="480" y="549" class="detail" text-anchor="middle">Reject mixed telemetry-revision; preserve unrelated targets and jobs</text>
+  <text x="480" y="574" class="detail" text-anchor="middle">Separate source / Collector inputs; Fleet does not patch Deployments</text>
   <text x="60" y="621" class="detail">Failed inventory read ≠ deletion. No assignment expiry or per-scrape inventory calls.</text>
   <text x="60" y="648" class="detail">Shared updates may interrupt collection. Queued / historical samples retain original attribution.</text>
-  <text x="60" y="675" class="detail">Delivery and restarts require reviewed ownership handoff and live validation.</text>
+  <text x="60" y="675" class="detail">Configuration writes ≠ reload or delivery. Owner verifies hardening and live behavior.</text>
 </svg>
