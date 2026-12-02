@@ -42,8 +42,12 @@ Raw operator collection stays independent. There is no management API credential
 active-generation marker, bypass flag, or second qualified endpoint.
 
 The control plane must register and remove targets and keep exporter/scraper
-configuration consistent through ownership or hardware changes. The controller
-that performs that work is **not implemented** in this change. A stale assignment
+configuration consistent through ownership or hardware changes. The proposed
+[BMC telemetry architecture](architecture.md) integrates that automation with the
+existing shared exporter and Collector through optional reconciliation in the
+Fleet manager. Fleet supplies desired configuration; its deployment owner applies
+it and restarts the shared workloads. Fleet does not patch Deployments or create
+per-Device workers or federation rules. A stale assignment
 continues to label fresh readings with its configured owner until the control
 plane replaces or removes it. That is the explicit trust boundary, not a source
 lease failure. Already queued samples retain their original labels and timestamps;

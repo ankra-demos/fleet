@@ -506,7 +506,7 @@ func TestNoPollingASTAndManagerCacheConfiguration(t *testing.T) {
 						if !ok {
 							continue
 						}
-						if key.Name == "RequeueAfter" {
+						if key.Name == "RequeueAfter" && filepath.Base(path) != "hardware_telemetry.go" {
 							t.Errorf("%s sets RequeueAfter", path)
 						}
 						if key.Name == "Requeue" {

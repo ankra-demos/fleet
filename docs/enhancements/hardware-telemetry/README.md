@@ -7,6 +7,14 @@ stage: alpha
 
 [Documentation overview](../../README.md) · [Architecture guide](../../architecture/README.md)
 
+For the current inventory-owner collection direction, start with the
+[Device BMC telemetry architecture](architecture.md): Fleet configures the existing
+hardware exporter and OpenTelemetry Collector from registered Devices, using
+optional reconciliation in the existing Fleet manager. The deployment owner
+applies configuration and restarts the shared workloads; Fleet does not manage
+their rollout. That overview supersedes both per-Device workers and a standalone
+telemetry controller. The broader consumer service proposal below remains separate.
+
 The architecture in this document is proposed, not deployed or qualified.
 Metric names, labels, intervals, and timings are provisional. The
 [2026-11-29 live validation](validation-2026-11-29.md) records working hardware

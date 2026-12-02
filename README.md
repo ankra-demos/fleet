@@ -59,9 +59,15 @@ The [trusted assignment exporter](docs/enhancements/hardware-telemetry/trusted-a
 accepts control-plane targets, owner labels, and sensor maps without inventory
 polling or configuration expiry. It preserves verified BMC TLS, mTLS scraper
 authentication, source timestamps, and sample freshness. The control plane owns
-stale assignments and target removal; its registration/removal controller is
-subsequent work, not implemented here. A stock OpenTelemetry Collector performs
-normalization and transport using matching assignment configuration.
+stale assignments and target removal. The proposed
+[Device BMC telemetry architecture](docs/enhancements/hardware-telemetry/architecture.md)
+automates configuration of the existing shared exporter and OpenTelemetry
+Collector from registered Devices through optional reconciliation in the existing
+Fleet manager. Fleet supplies desired configuration; the deployment owner applies
+it and restarts workloads where required. Fleet does not patch Deployments or
+manage a rollout state machine. Dynamic delivery has not been verified live.
+Platform Telemetry owns downstream distribution; Fleet generates no per-Device
+workloads or federation rules.
 
 Control-plane [resource metadata](docs/enhancements/hardware-telemetry/resource-metadata.md)
 is a separate feed: Fleet defines

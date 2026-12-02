@@ -36,6 +36,7 @@ const leaseName = "fleet-manager.fleet.datumapis.com"
 
 type managerFlags struct {
 	configPath, privateNamespace, leaderElectionNamespace string
+	hardwareTelemetryConfigPath                           string
 
 	syntheticStaging                                            bool
 	syntheticProviderURL, syntheticTokenFile, syntheticLocation string
@@ -47,6 +48,7 @@ type managerFlags struct {
 func bindFlags(flags *flag.FlagSet) *managerFlags {
 	f := &managerFlags{}
 	flags.StringVar(&f.configPath, "config", "", "path to the FleetManager configuration file (authority and project discovery)")
+	flags.StringVar(&f.hardwareTelemetryConfigPath, "hardware-telemetry-config", "", "optional hardware telemetry desired-configuration JSON file; disabled when omitted")
 	flags.StringVar(&f.privateNamespace, "private-namespace", "", "service-controlled private record namespace")
 	flags.StringVar(&f.leaderElectionNamespace, "leader-election-namespace", "", "management-cluster namespace for the leader lease")
 	flags.BoolVar(&f.syntheticStaging, "synthetic-staging", false, "enable the explicit non-production synthetic allocation integration for one consumer project")
@@ -94,6 +96,8 @@ func main() {
 	must(flags.validate())
 	cfg, err := projectdiscovery.LoadConfig(flags.configPath)
 	must(err)
+	telemetryConfig, err := eventmanager.LoadHardwareTelemetryConfig(flags.hardwareTelemetryConfigPath, cfg.AuthorityID)
+	must(err)
 
 	scheme := runtime.NewScheme()
 	must(clientgoscheme.AddToScheme(scheme))
@@ -131,6 +135,7 @@ func main() {
 	for _, runnable := range selection.LocalRunnables {
 		must(mgr.GetLocalManager().Add(runnable))
 	}
+	must(eventmanager.SetupHardwareTelemetry(mgr.GetLocalManager(), selection.RootConfig, selection.ProjectConfig, telemetryConfig))
 	privateCluster, err := ctrlcluster.New(hostConfig, func(options *ctrlcluster.Options) {
 		options.Scheme = scheme
 		options.Cache = eventmanager.PrivateCacheOptions(flags.privateNamespace)
