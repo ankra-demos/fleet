@@ -52,6 +52,11 @@ spec:
             capabilities:
               drop:
                 - ALL
+          args:
+            - /usr/local/bin/fleet-simulator
+            - --listen-address=:8080
+            - --state-file=/tmp/fleet-simulator/state.json
+            - --runtime-token-file=/etc/fleet-simulator/FLEET_SIMULATOR_RUNTIME_TOKEN
           ports:
             - name: http
               containerPort: 8080
@@ -59,9 +64,17 @@ spec:
           env:
             - name: ANKRA_RELEASE
               value: "${{ ankra.image_tag }}"
+            - name: FLEET_SIMULATOR_RUNTIME_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-env
+                  key: FLEET_SIMULATOR_RUNTIME_TOKEN
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: runtime-token
+              mountPath: /etc/fleet-simulator
+              readOnly: true
           startupProbe:
             httpGet:
               path: /healthz
@@ -90,3 +103,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: runtime-token
+          secret:
+            secretName: fleet-env
+            items:
+              - key: FLEET_SIMULATOR_RUNTIME_TOKEN
+                path: FLEET_SIMULATOR_RUNTIME_TOKEN
