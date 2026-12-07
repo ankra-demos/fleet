@@ -33,6 +33,7 @@ stages:
   - name: "test"
     kind: "run"
     image: "golang:1.27-alpine"
+    timeout: "60m"
     run: "mkdir -p /workspace/.ankra-go/tmp && go test ./..."
     needs:
       - "checkout"
