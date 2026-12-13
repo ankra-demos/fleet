@@ -33,6 +33,9 @@ stages:
   - name: "test"
     kind: "run"
     image: "golang:1.27-alpine"
+    resources:
+      cpu: "4"
+      memory: "8Gi"
     run: "mkdir -p /workspace/.ankra-go/tmp && go test ./..."
     needs:
       - "checkout"
