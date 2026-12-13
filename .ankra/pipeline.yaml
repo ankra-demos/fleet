@@ -36,7 +36,7 @@ stages:
     resources:
       cpu: "4"
       memory: "3500Mi"
-    run: "mkdir -p /workspace/.ankra-go/tmp && df -h /dev/shm && TMPDIR=/dev/shm go test ./..."
+    run: "mkdir -p /workspace/.ankra-go/tmp && go test -exec 'env -u GOTMPDIR' ./..."
     needs:
       - "checkout"
     env:
