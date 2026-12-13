@@ -36,7 +36,7 @@ stages:
     resources:
       cpu: "4"
       memory: "3500Mi"
-    run: "mkdir -p /workspace/.ankra-go/tmp && go test ./..."
+    run: "mkdir -p /workspace/.ankra-go/tmp && df -h /dev/shm && go test ./..."
     needs:
       - "checkout"
     env:
@@ -44,6 +44,7 @@ stages:
       GOMODCACHE: "/workspace/.ankra-go/mod"
       GOPATH: "/workspace/.ankra-go"
       GOTMPDIR: "/workspace/.ankra-go/tmp"
+      TMPDIR: "/dev/shm"
     cache:
       - key: "go-${{ hashFiles('go.mod', 'go.sum') }}"
         paths:
