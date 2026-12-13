@@ -36,7 +36,7 @@ stages:
     resources:
       cpu: "4"
       memory: "3500Mi"
-    run: "mkdir -p /workspace/.ankra-go/tmp && grep -E ' /tmp | /dev/shm | /workspace ' /proc/mounts; env | grep -E '^TMPDIR=' || echo TMPDIR-unset; for d in /tmp /dev/shm /workspace; do f=$d/probe-$$; printf x > $f; a=$(stat -c '%d:%i %y' $f); rm $f; printf x > $f; b=$(stat -c '%d:%i %y' $f); rm $f; echo PROBE $d before=$a after=$b; done; for d in /tmp /dev/shm; do TMPDIR=$d go test -count=3 -run TestGuardInvalidation ./internal/hardwarequalification/ 2>&1 | tail -3 | sed s,^,GUARD-$d:,; done; exit 1"
+    run: "mkdir -p /workspace/.ankra-go/tmp && df -h /dev/shm && TMPDIR=/dev/shm go test ./..."
     needs:
       - "checkout"
     env:
